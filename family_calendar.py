@@ -730,7 +730,7 @@ MONTH_WEEKS = 2      # this week and next: a whole month was too much for the wa
 
 def month_view(items, today, weeks=MONTH_WEEKS):
     """Picture B: a calendar grid of `weeks` weeks from this Monday, every event in its day.
-    Days already gone keep their events and are crossed off, like a paper calendar."""
+    Days already gone keep their events and get a red stroke through them, like a paper calendar."""
     start = today - dt.timedelta(days=today.weekday())
     end = start + dt.timedelta(days=7 * weeks - 1)
     live = [i for i in items if i["kind"] == "span" and i["last"] >= start and i["first"] <= end]
@@ -990,11 +990,10 @@ def draw_month(art, view, folks, place=""):
                 y = ey + m * step
                 rrect(d, (x + 8, y + 3, x + 12, y + step * 0.75), 2, rgb(colour_for(it["who"], folks), dim))
                 text(d, (x + 19, y), fit_label(d, it, f_ev, (colw - 26) * S), f_ev, CREAM[:3] + (dim,))
-            if day["past"]:                  # crossed off
-                for a, b in (((x + 8, ry + 8), (x + colw - 8, ry + rh - 8)),
-                             ((x + colw - 8, ry + 8), (x + 8, ry + rh - 8))):
-                    d.line([(round(a[0] * S), round(a[1] * S)), (round(b[0] * S), round(b[1] * S))],
-                           fill=(246, 241, 232, 110), width=round(2 * S))
+            if day["past"]:                  # crossed off: one red stroke, like a pen on paper
+                d.line([(round((x + 12) * S), round((ry + rh - 10) * S)),
+                        (round((x + colw - 12) * S), round((ry + 10) * S))],
+                       fill=(214, 69, 58, 215), width=round(4 * S))
     return img
 
 
@@ -1114,7 +1113,7 @@ def forecast_line(lat, lon, get=None):
 
 # ----------------------------------------------------------------------------- the whole job
 
-DRAW_VERSION = 4     # bump when the pictures' design changes, so the TV is redrawn
+DRAW_VERSION = 5     # bump when the pictures' design changes, so the TV is redrawn
 
 
 def signature(layout, today, items):
