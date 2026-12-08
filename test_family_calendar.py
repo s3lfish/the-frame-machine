@@ -126,6 +126,11 @@ class Rules(unittest.TestCase):
                           ev("面谈", "Home", "2026-12-09T10:00", "2026-12-09T11:00")])
         self.assertEqual(len(out), 4)
 
+    def test_the_very_same_event_twice_on_one_calendar_shows_once(self):
+        out = self.items([ev("Todd's 41st Birthday", "Birthdays", "2026-12-18", all_day=True),
+                          ev("Todd's 41st Birthday", "Birthdays", "2026-12-18", all_day=True)])
+        self.assertEqual(len(out), 1)
+
     def test_tidy_keeps_a_short_title_whole_and_never_returns_nothing(self):
         self.assertEqual(fc.tidy("Riley - swimming lesson"), "Riley - swimming lesson")
         self.assertEqual(fc.tidy("Pre-Season Camp - Hills - Details TBC"), "Pre-Season Camp")
@@ -262,7 +267,8 @@ class Views(unittest.TestCase):
         self.assertEqual(v["start"], dt.date(2026, 12, 7))
         first = v["rows"][0]["days"]
         self.assertEqual(first[0]["items"], [])                              # Monday is past
-        self.assertEqual([i["title"] for i in first[3]["items"]], ["Alex at work", "Swim"])
+        self.assertEqual([i["title"] for i in first[3]["items"]], ["Swim"])
+        self.assertEqual([i["title"] for i in first[3]["lines"]], ["Alex at work"])   # beside the date
         placed = [s["title"] for r in v["rows"] for _, s in r["bars"]]
         self.assertEqual(sorted(set(placed)), sorted(f"Stay {n}" for n in range(8)))
         for r in v["rows"]:                                                  # no overlaps in a lane

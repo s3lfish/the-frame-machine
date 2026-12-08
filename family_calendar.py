@@ -428,6 +428,8 @@ def build_items(events, cfg):
             if seen[k]["who"] != i["who"]:
                 seen[k]["who"] = HOME_KEY
             continue
+        if k in seen and seen[k]["title"] == i["title"]:     # the very same event twice on one
+            continue                                         # calendar (two "Birthdays" calendars)
         seen.setdefault(k, i)
         out.append(i)
     return out
@@ -701,7 +703,7 @@ def week_view(items, today, days=7):
         d = today + dt.timedelta(days=n)
         picks = sorted((i for i in on_day(items, d) if i["kind"] in ("allday", "timed")),
                        key=_day_order)
-        cols.append({"date": d, "items": picks})
+        cols.append({"date": d, "items": picks, "lines": [i for i in on_day(items, d) if i["kind"] == "line"]})
     return {"start": today, "days": cols, "spans": [s for _, s in bars], "bars": bars, "notes": notes,
             "hidden_stays": len(spans) - len(bars)}
 
@@ -722,9 +724,10 @@ def _pack(spans, lanes_n):
 
 
 MONTH_LANES = 4
+MONTH_WEEKS = 4      # this week and the next three: five rows made every event too small to read
 
 
-def month_view(items, today, weeks=5):
+def month_view(items, today, weeks=MONTH_WEEKS):
     """Picture B: a wall-calendar grid of `weeks` weeks from this Monday, every event in its day."""
     start = today - dt.timedelta(days=today.weekday())
     end = start + dt.timedelta(days=7 * weeks - 1)
@@ -743,8 +746,9 @@ def month_view(items, today, weeks=5):
         for k in range(7):
             d = w0 + dt.timedelta(days=k)
             evs = [] if d < today else sorted(
-                (i for i in on_day(items, d) if i["kind"] in ("allday", "timed", "line")), key=_day_order)
-            days.append({"date": d, "items": evs, "past": d < today})
+                (i for i in on_day(items, d) if i["kind"] in ("allday", "timed")), key=_day_order)
+            lines = [] if d < today else [i for i in on_day(items, d) if i["kind"] == "line"]
+            days.append({"date": d, "items": evs, "lines": lines, "past": d < today})
         bars = _pack(here, MONTH_LANES)
         rows.append({"start": w0, "days": days, "bars": bars, "hidden_stays": len(here) - len(bars)})
     return {"start": start, "today": today, "rows": rows, "notes": notes}
@@ -876,6 +880,12 @@ def draw_week(art, view, folks, place=""):
         text(d, (x + 8, head_y), name, fs, (255, 255, 255, 255) if today else (233, 226, 214, 255))
         nx = x + 8 + d.textlength(name, font=fs) / S + 8
         text(d, (nx, head_y + 8), date, font("sans", 13), MUTED_DARK)
+        if day.get("lines"):                 # work lines ("Jessie at work") ride beside the date
+            lx = nx + d.textlength(date, font=font("sans", 13)) / S + 8
+            f_ln = font("sans", 11, 600)
+            words = " · ".join(i["label"] for i in day["lines"])
+            text(d, (lx, head_y + 10), fit(d, words, f_ln, (x + colw - 6 - lx) * S), f_ln,
+                 rgb(colour_for(day["lines"][0]["who"], folks)))
         y = items_y
         for it in day["items"]:
             rrect(d, (x + 8, y + 2, x + 12, y + row_h * 0.7), 2, rgb(colour_for(it["who"], folks)))
@@ -907,37 +917,38 @@ def _note(spans):
 def draw_month(art, view, folks, place=""):
     """Picture B: the month as a grid over most of the art, every event in its day."""
     img = _base(art)
-    top, bottom, left, width = 56, 696, 44, 1192
+    top, bottom, left, width = 12, 710, 44, 1192
     frost(img, (24, top, 1256, bottom))
     d = ImageDraw.Draw(img, "RGBA")
-    caption(d, (40, top - 24), place)
     today, rows = view["today"], view["rows"]
     months = []
     for r in rows:
         for day in r["days"]:
             if not day["past"] and day["date"].strftime("%B") not in months:
                 months.append(day["date"].strftime("%B"))
-    text(d, (left, top + 12), " · ".join(months[:2]), font("serif", 26, 600), (255, 255, 255, 255))
-    note = _note(view["notes"])
-    if note:
-        text(d, (left + width, top + 22), fit(d, note, font("sans", 12), 600 * S), font("sans", 12),
+    text(d, (left, top + 8), " · ".join(months[:2]), font("serif", 24, 600), (255, 255, 255, 255))
+    note = " · ".join(x for x in (_note(view["notes"]), place) if x)     # the art's place goes here,
+    if note:                                                             # there's no room above
+        text(d, (left + width, top + 16), fit(d, note, font("sans", 12), 600 * S), font("sans", 12),
              MUTED_DARK, anchor="ra")
     colw = width / 7
     f_wd = font("sans", 11, 600)
     for k, name in enumerate(("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")):
-        text(d, (left + k * colw + 8, top + 50), name, f_wd, MUTED_DARK)
-    gy0, gy1 = top + 68, bottom - 12
+        text(d, (left + k * colw + 8, top + 44), name, f_wd, MUTED_DARK)
+    gy0, gy1 = top + 60, bottom - 8
+    BAR, HEAD = 15, 23                       # a stay's row, and the date row
     # Rows take the height they need: one text size for the whole month (as large as fits,
-    # up to 17 design pixels a line), and any room left over shared out evenly.
+    # up to 17 design pixels a line), and any room left over shared out evenly. Work lines
+    # ("Jessie at work") sit on the date row, beside the date, so they cost no height.
     lanes_of = [1 + max([-1] + [ln for ln, _ in r["bars"]]) for r in rows]
     most_of = [max([0] + [len(day["items"]) for day in r["days"]]) for r in rows]
-    fixed = sum(28 + ln * 17 for ln in lanes_of)
-    step = max(11, min(17, (gy1 - gy0 - fixed) / max(1, sum(most_of))))
-    needs = [28 + ln * 17 + m * step for ln, m in zip(lanes_of, most_of)]
+    fixed = sum(HEAD + 6 + ln * BAR for ln in lanes_of)
+    step = max(11.5, min(17, (gy1 - gy0 - fixed) / max(1, sum(most_of))))
+    needs = [HEAD + 6 + ln * BAR + m * step for ln, m in zip(lanes_of, most_of)]
     if sum(needs) > gy1 - gy0:               # a very busy month: shrink every row to fit, then
         needs = [h * (gy1 - gy0) / sum(needs) for h in needs]      # cells say "+N more"
     spare = max(0, (gy1 - gy0 - sum(needs)) / len(rows))
-    f_ev = font("sans", max(9, min(13, round(step * 0.78))))
+    f_ev = font("sans", max(10, min(14, round(step * 0.8))))
     line = (246, 241, 232, 36)
     ry = gy0
     for n, r in enumerate(rows):
@@ -953,23 +964,30 @@ def draw_month(art, view, folks, place=""):
                 rrect(d, (x + 2, ry + 2, x + colw - 2, ry + rh - 2), 6, (246, 241, 232, 34))
             num = day["date"].strftime("%-d %b") if day["date"].day == 1 else str(day["date"].day)
             colour = (150, 144, 136, 255) if day["past"] else ((255, 255, 255, 255) if day["date"] == today else CREAM)
-            text(d, (x + 8, ry + 5), num, font("sans", 13, 700 if day["date"] == today else 600), colour)
+            f_num = font("sans", 13, 700 if day["date"] == today else 600)
+            text(d, (x + 8, ry + 5), num, f_num, colour)
+            if day["lines"]:
+                nx = x + 8 + d.textlength(num, font=f_num) / S + 8
+                f_ln = font("sans", 11, 600)
+                words = " · ".join(i["label"] for i in day["lines"])
+                text(d, (nx, ry + 7), fit(d, words, f_ln, (x + colw - 6 - nx) * S), f_ln,
+                     rgb(colour_for(day["lines"][0]["who"], folks)))
         lanes = 1 + max([-1] + [ln for ln, _ in r["bars"]])
         f_bar = font("sans", 11, 600)
         for ln, sp in r["bars"]:
             a = (sp["first"] - r["start"]).days
             b = (sp["last"] - r["start"]).days
             x0, x1 = left + a * colw + 3, left + (b + 1) * colw - 3
-            y0 = ry + 24 + ln * 17
-            rrect(d, (x0, y0, x1, y0 + 15), 4, rgb(colour_for(sp["who"], folks)))
-            text(d, (x0 + 5, y0 + 2), fit_label(d, sp, f_bar, (x1 - x0 - 10) * S), f_bar, INK)
-        ey = ry + 26 + lanes * 17
+            y0 = ry + HEAD + ln * BAR
+            rrect(d, (x0, y0, x1, y0 + BAR - 2), 4, rgb(colour_for(sp["who"], folks)))
+            text(d, (x0 + 5, y0 + 1), fit_label(d, sp, f_bar, (x1 - x0 - 10) * S), f_bar, INK)
+        ey = ry + HEAD + 3 + lanes * BAR
         if r.get("hidden_stays"):
             text(d, (left + width - 6, ry + 5), f"+{r['hidden_stays']} more stays", font("sans", 11, 600),
                  MUTED_DARK, anchor="ra")
         for k, day in enumerate(r["days"]):
             x = left + k * colw
-            for m, it in enumerate(_fit_count(day["items"], (ry + rh - 3 - ey) // step)):
+            for m, it in enumerate(_fit_count(day["items"], (ry + rh - 2 - ey) // step)):
                 y = ey + m * step
                 rrect(d, (x + 7, y + 2, x + 10, y + step * 0.8), 1.5, rgb(colour_for(it["who"], folks)))
                 text(d, (x + 14, y), fit_label(d, it, f_ev, (colw - 20) * S), f_ev, CREAM)
@@ -1092,9 +1110,12 @@ def forecast_line(lat, lon, get=None):
 
 # ----------------------------------------------------------------------------- the whole job
 
+DRAW_VERSION = 2     # bump when the pictures' design changes, so the TV is redrawn
+
+
 def signature(layout, today, items):
     """Changes when what the wall should show changes, so a refresh can skip re-uploading."""
-    blob = json.dumps([layout, today.isoformat()] + sorted(
+    blob = json.dumps([DRAW_VERSION, layout, today.isoformat()] + sorted(
         [i.get("label", i["title"]), i["who"], i["first"].isoformat(), i["last"].isoformat(),
          i.get("time", ""), i.get("weight", 1)] for i in items), default=str)
     return hashlib.sha1(blob.encode()).hexdigest()[:16]
