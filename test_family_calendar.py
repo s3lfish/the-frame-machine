@@ -263,7 +263,7 @@ class Views(unittest.TestCase):
                 ev("Swim", "Mia", "2026-12-10T16:00", "2026-12-10T17:00"),
                 ev("Squad", "Alex work", "2026-12-10T08:00", "2026-12-10T09:00")]
         items, _ = self.labelled(evs)
-        v = fc.month_view(items, TUE)
+        v = fc.month_view(items, TUE, weeks=5)
         self.assertEqual(v["start"], dt.date(2026, 12, 7))
         first = v["rows"][0]["days"]
         self.assertTrue(first[0]["past"])                                     # Monday is crossed off

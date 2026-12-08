@@ -217,15 +217,16 @@ persist. For scheduled changes, set the schedule in the panel (writes cron insid
 ## Family calendar (optional)
 
 The Frame can carry the family's calendar over the art, so a glance from the couch tells you
-what the week and the month ahead look like. Detail stays on your phone or computer; the wall
+what the next couple of weeks look like. Detail stays on your phone or computer; the wall
 gives the broad shape.
 
 - **06:30 to 08:30, today in detail.** A paper panel beside a slice of the art: a column per
   person, the weather and what to wear, and tomorrow's first things. Weekends skip it unless
   you turn it on.
-- **08:30 to 21:00, the week and the month.** The pieces the TV's slideshow cycles alternate
-  between the week at a glance along the bottom and a month grid over most of the art. Both
-  show every event and every stay, growing or tightening to fit. Set the number of pictures
+- **08:30 to 21:00, the week and the next two weeks.** The pieces on the TV alternate
+  between the week at a glance and a calendar grid of this week and next (days already gone
+  are crossed off). Both sit along the bottom, show every event and every stay, and grow
+  upwards to fit. Set the number of pictures
   to an even number (six works well) so each view gets half.
 - **After 21:00, art only.**
 

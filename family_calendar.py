@@ -17,7 +17,7 @@ Three steps, kept apart on purpose:
 
 Then the pictures: a morning layout (today in detail), and two daytime layouts that
 alternate across the pieces the TV's slideshow rotates (the week at a glance, and the next
-month as a grid, every event in its day). Everything is drawn at the Frame's 3840x2160.
+next two weeks as a grid, every event in its day). Everything is drawn at the Frame's 3840x2160.
 """
 
 import datetime as dt
@@ -725,11 +725,11 @@ def _pack(spans, lanes_n):
 
 
 MONTH_LANES = 4
-MONTH_WEEKS = 4      # this week and the next three: five rows made every event too small to read
+MONTH_WEEKS = 2      # this week and next: a whole month was too much for the wall
 
 
 def month_view(items, today, weeks=MONTH_WEEKS):
-    """Picture B: a wall-calendar grid of `weeks` weeks from this Monday, every event in its day.
+    """Picture B: a calendar grid of `weeks` weeks from this Monday, every event in its day.
     Days already gone keep their events and are crossed off, like a paper calendar."""
     start = today - dt.timedelta(days=today.weekday())
     end = start + dt.timedelta(days=7 * weeks - 1)
@@ -881,7 +881,7 @@ def draw_week(art, view, folks, place=""):
         text(d, (x + 8, head_y), name, fs, (255, 255, 255, 255) if today else (233, 226, 214, 255))
         nx = x + 8 + d.textlength(name, font=fs) / S + 8
         text(d, (nx, head_y + 8), date, font("sans", 13), MUTED_DARK)
-        if day.get("lines"):                 # work lines ("Jessie at work") ride beside the date
+        if day.get("lines"):                 # work lines ("Alex at work") ride beside the date
             lx = nx + d.textlength(date, font=font("sans", 13)) / S + 8
             f_ln = font("sans", 11, 600)
             words = " · ".join(i["label"] for i in day["lines"])
@@ -916,46 +916,45 @@ def _note(spans):
 
 
 def draw_month(art, view, folks, place=""):
-    """Picture B: the month as a grid over most of the art, every event in its day."""
+    """Picture B: this week and next as a calendar grid along the bottom, every event in its
+    day, past days crossed off. The panel grows upwards to fit, up to the full picture."""
     img = _base(art)
-    top, bottom, left, width = 12, 710, 44, 1192
+    bottom, left, width = 704, 44, 1192
+    today, rows = view["today"], view["rows"]
+    BAR, HEAD, HEADER = 22, 32, 64          # a stay's row, the date row, the title and weekdays
+    lanes_of = [1 + max([-1] + [ln for ln, _ in r["bars"]]) for r in rows]
+    most_of = [max([1] + [len(day["items"]) for day in r["days"]]) for r in rows]
+    fixed = sum(HEAD + 6 + ln * BAR for ln in lanes_of)
+    room = bottom - 8 - 12 - HEADER                        # the most the grid can have
+    step = max(12, min(26, (room - fixed) / sum(most_of)))
+    needs = [HEAD + 6 + ln * BAR + m * step for ln, m in zip(lanes_of, most_of)]
+    if sum(needs) > room:                    # very busy: shrink to fit, then cells say "+N more"
+        needs = [h * room / sum(needs) for h in needs]
+    top = bottom - 8 - sum(needs) - HEADER
     frost(img, (24, top, 1256, bottom))
     d = ImageDraw.Draw(img, "RGBA")
-    today, rows = view["today"], view["rows"]
+    caption(d, (40, top - 24), place) if top > 40 else None
     months = []
     for r in rows:
         for day in r["days"]:
             if not day["past"] and day["date"].strftime("%B") not in months:
                 months.append(day["date"].strftime("%B"))
-    text(d, (left, top + 8), " · ".join(months[:2]), font("serif", 24, 600), (255, 255, 255, 255))
-    note = " · ".join(x for x in (_note(view["notes"]), place) if x)     # the art's place goes here,
-    if note:                                                             # there's no room above
-        text(d, (left + width, top + 16), fit(d, note, font("sans", 12), 600 * S), font("sans", 12),
+    text(d, (left, top + 10), " · ".join(months[:2]), font("serif", 24, 600), (255, 255, 255, 255))
+    note = " · ".join(x for x in (_note(view["notes"]), "" if top > 40 else place) if x)
+    if note:
+        text(d, (left + width, top + 18), fit(d, note, font("sans", 12), 600 * S), font("sans", 12),
              MUTED_DARK, anchor="ra")
     colw = width / 7
-    f_wd = font("sans", 11, 600)
     for k, name in enumerate(("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")):
-        text(d, (left + k * colw + 8, top + 44), name, f_wd, MUTED_DARK)
-    gy0, gy1 = top + 60, bottom - 8
-    BAR, HEAD = 15, 23                       # a stay's row, and the date row
-    # Rows take the height they need: one text size for the whole month (as large as fits,
-    # up to 17 design pixels a line), and any room left over shared out evenly. Work lines
-    # ("Jessie at work") sit on the date row, beside the date, so they cost no height.
-    lanes_of = [1 + max([-1] + [ln for ln, _ in r["bars"]]) for r in rows]
-    most_of = [max([0] + [len(day["items"]) for day in r["days"]]) for r in rows]
-    fixed = sum(HEAD + 6 + ln * BAR for ln in lanes_of)
-    step = max(11.5, min(17, (gy1 - gy0 - fixed) / max(1, sum(most_of))))
-    needs = [HEAD + 6 + ln * BAR + m * step for ln, m in zip(lanes_of, most_of)]
-    if sum(needs) > gy1 - gy0:               # a very busy month: shrink every row to fit, then
-        needs = [h * (gy1 - gy0) / sum(needs) for h in needs]      # cells say "+N more"
-    spare = max(0, (gy1 - gy0 - sum(needs)) / len(rows))
-    f_ev = font("sans", max(10, min(14, round(step * 0.8))))
+        text(d, (left + k * colw + 8, top + 46), name, font("sans", 11, 600), MUTED_DARK)
+    f_ev = font("sans", max(10, min(15, round(step * 0.6))))
+    f_bar, f_ln = font("sans", 13, 600), font("sans", 12, 600)
     line = (246, 241, 232, 36)
-    ry = gy0
+    ry = top + HEADER
     for n, r in enumerate(rows):
-        rh = needs[n] + spare
+        rh = needs[n]
         if n:
-            ry += needs[n - 1] + spare
+            ry += needs[n - 1]
         d.line([(round(left * S), round(ry * S)), (round((left + width) * S), round(ry * S))], fill=line, width=S)
         for k, day in enumerate(r["days"]):
             x = left + k * colw
@@ -965,39 +964,37 @@ def draw_month(art, view, folks, place=""):
                 rrect(d, (x + 2, ry + 2, x + colw - 2, ry + rh - 2), 6, (246, 241, 232, 34))
             num = day["date"].strftime("%-d %b") if day["date"].day == 1 else str(day["date"].day)
             colour = (150, 144, 136, 255) if day["past"] else ((255, 255, 255, 255) if day["date"] == today else CREAM)
-            f_num = font("sans", 13, 700 if day["date"] == today else 600)
-            text(d, (x + 8, ry + 5), num, f_num, colour)
-            if day["lines"]:
+            f_num = font("sans", 16, 700 if day["date"] == today else 600)
+            text(d, (x + 8, ry + 6), num, f_num, colour)
+            if day["lines"]:                 # work lines ("Alex at work") ride beside the date
                 nx = x + 8 + d.textlength(num, font=f_num) / S + 8
-                f_ln = font("sans", 11, 600)
                 words = " · ".join(i["label"] for i in day["lines"])
-                text(d, (nx, ry + 7), fit(d, words, f_ln, (x + colw - 6 - nx) * S), f_ln,
+                text(d, (nx, ry + 10), fit(d, words, f_ln, (x + colw - 6 - nx) * S), f_ln,
                      rgb(colour_for(day["lines"][0]["who"], folks), 110 if day["past"] else 255))
         lanes = 1 + max([-1] + [ln for ln, _ in r["bars"]])
-        f_bar = font("sans", 11, 600)
         for ln, sp in r["bars"]:
             a = (sp["first"] - r["start"]).days
             b = (sp["last"] - r["start"]).days
             x0, x1 = left + a * colw + 3, left + (b + 1) * colw - 3
             y0 = ry + HEAD + ln * BAR
-            rrect(d, (x0, y0, x1, y0 + BAR - 2), 4, rgb(colour_for(sp["who"], folks)))
-            text(d, (x0 + 5, y0 + 1), fit_label(d, sp, f_bar, (x1 - x0 - 10) * S), f_bar, INK)
-        ey = ry + HEAD + 3 + lanes * BAR
+            rrect(d, (x0, y0, x1, y0 + BAR - 3), 5, rgb(colour_for(sp["who"], folks)))
+            text(d, (x0 + 7, y0 + 2), fit_label(d, sp, f_bar, (x1 - x0 - 14) * S), f_bar, INK)
+        ey = ry + HEAD + 4 + lanes * BAR
         if r.get("hidden_stays"):
-            text(d, (left + width - 6, ry + 5), f"+{r['hidden_stays']} more stays", font("sans", 11, 600),
+            text(d, (left + width - 6, ry + 8), f"+{r['hidden_stays']} more stays", font("sans", 11, 600),
                  MUTED_DARK, anchor="ra")
         for k, day in enumerate(r["days"]):
             x = left + k * colw
             dim = 110 if day["past"] else 255
             for m, it in enumerate(_fit_count(day["items"], (ry + rh - 2 - ey) // step)):
                 y = ey + m * step
-                rrect(d, (x + 7, y + 2, x + 10, y + step * 0.8), 1.5, rgb(colour_for(it["who"], folks), dim))
-                text(d, (x + 14, y), fit_label(d, it, f_ev, (colw - 20) * S), f_ev, CREAM[:3] + (dim,))
+                rrect(d, (x + 8, y + 3, x + 12, y + step * 0.75), 2, rgb(colour_for(it["who"], folks), dim))
+                text(d, (x + 19, y), fit_label(d, it, f_ev, (colw - 26) * S), f_ev, CREAM[:3] + (dim,))
             if day["past"]:                  # crossed off
-                for a, b in (((x + 6, ry + 6), (x + colw - 6, ry + rh - 6)),
-                             ((x + colw - 6, ry + 6), (x + 6, ry + rh - 6))):
+                for a, b in (((x + 8, ry + 8), (x + colw - 8, ry + rh - 8)),
+                             ((x + colw - 8, ry + 8), (x + 8, ry + rh - 8))):
                     d.line([(round(a[0] * S), round(a[1] * S)), (round(b[0] * S), round(b[1] * S))],
-                           fill=(246, 241, 232, 120), width=round(2 * S))
+                           fill=(246, 241, 232, 110), width=round(2 * S))
     return img
 
 
@@ -1117,7 +1114,7 @@ def forecast_line(lat, lon, get=None):
 
 # ----------------------------------------------------------------------------- the whole job
 
-DRAW_VERSION = 3     # bump when the pictures' design changes, so the TV is redrawn
+DRAW_VERSION = 4     # bump when the pictures' design changes, so the TV is redrawn
 
 
 def signature(layout, today, items):
@@ -1144,7 +1141,7 @@ def prepare(cfg, cfg_dir, now=None, events=None, post=None):
 
 def overlay(art, plan, cfg, index=0, place="", weather=None):
     """Draw the planned layout over one piece. Daytime pieces alternate the week (even index)
-    and the month (odd index), so the TV's slideshow shows both."""
+    and the two-week grid (odd index), so the rotation shows both."""
     folks = people(cfg)
     if plan["layout"] == "morning":
         return draw_morning(art, morning_view(plan["items"], cfg, plan["today"]), folks, place, weather)
