@@ -230,7 +230,8 @@ gives the broad shape.
   to an even number (six works well) so each view gets half.
 - **After 21:00, art only.**
 
-The times are yours to set in the panel. Every 15 minutes a small job checks whether the
+The times are yours to set in the panel (leave the morning time blank to skip that layout).
+Every 15 minutes, and within a minute of the TV waking up, a small job checks whether the
 wall should change (a new event, a new day, the next layout) and only then redraws the
 pieces already on the TV. It never wakes the TV and never interrupts someone watching.
 

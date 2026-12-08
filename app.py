@@ -239,10 +239,10 @@ def write_calendar_schedule(cfg):
         with open(CAL_PLIST, "wb") as f:
             plistlib.dump({"Label": CAL_LABEL,
                            "ProgramArguments": [PYTHON, SCRIPT, "--calendar-refresh"],
-                           "StartInterval": CAL_EVERY_MIN * 60, "StandardOutPath": LOG,
+                           "StartInterval": 60, "StandardOutPath": LOG,      # a cheap knock each minute
                            "StandardErrorPath": LOG, "RunAtLoad": True}, f)
         r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", CAL_PLIST], capture_output=True, text=True)
-        return " The calendar is checked every 15 minutes." if r.returncode == 0 \
+        return " The calendar is checked every 15 minutes, and as soon as the TV wakes." if r.returncode == 0 \
             else f" (The calendar job didn't start: {r.stderr.strip()[:120]})"
     if sysname == "Linux":
         tag = "# calendar-of-frameart"          # must not contain the daily job's "# frameart"
@@ -254,12 +254,12 @@ def write_calendar_schedule(cfg):
             return ""                            # never installed: leave the crontab alone
         kept = [l for l in existing if tag not in l and l.strip()]
         if on:
-            kept.append(f"*/{CAL_EVERY_MIN} * * * * {PYTHON} {SCRIPT} --calendar-refresh >> {LOG} 2>&1  {tag}")
+            kept.append(f"* * * * * {PYTHON} {SCRIPT} --calendar-refresh >> {LOG} 2>&1  {tag}")
         try:
             subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n", text=True, capture_output=True)
         except FileNotFoundError:
             return ""
-        return " The calendar is checked every 15 minutes." if on else ""
+        return " The calendar is checked every 15 minutes, and as soon as the TV wakes." if on else ""
     return ""
 
 def write_schedule(cfg):
@@ -806,7 +806,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   <input type="text" id="cal_keep_off" class="txt" placeholder="surprise, secret">
   <label class="f" style="margin-top:16px">Through the day</label>
   <div class="row">
-   <div><label class="sub">Today in detail from</label><input type="time" id="cal_t_morning"></div>
+   <div><label class="sub">Today in detail from (blank: none)</label><input type="time" id="cal_t_morning"></div>
    <div><label class="sub">Week and month from</label><input type="time" id="cal_t_day"></div>
    <div><label class="sub">Art only from</label><input type="time" id="cal_t_art"></div>
   </div>
@@ -986,7 +986,7 @@ function calPeople(){const old=Object.fromEntries((cfg.calendar_people||[]).map(
     const m=x.match(/^([^()]+?)\\s*(?:\\(([^)]*)\\))?$/)||[null,x,''];
     const name=m[1].trim(), aliases=(m[2]||'').split(',').map(a=>a.trim()).filter(Boolean);
     return {key:name,name,aliases,colour:old[name]||PALETTE[i%PALETTE.length]};});}
-function calSchedule(){return [{at:$('cal_t_morning').value||'06:30',layout:'morning'},
+function calSchedule(){return [...($('cal_t_morning').value?[{at:$('cal_t_morning').value,layout:'morning'}]:[]),
   {at:$('cal_t_day').value||'08:30',layout:'day'},{at:$('cal_t_art').value||'21:00',layout:'art'}];}
 function calCollect(){
   document.querySelectorAll('.calrow').forEach(r=>{const n=r.dataset.cal;
@@ -1018,7 +1018,7 @@ $('cal_people').value=calPeopleText();
 $('cal_people').onchange=()=>{calCollect(); calRows(calNames);};
 $('cal_keep_off').value=(cfg.calendar_keep_off||[]).join(', ');
 (()=>{const sch=Object.fromEntries((cfg.calendar_schedule||[]).map(x=>[x.layout,x.at]));
-  $('cal_t_morning').value=sch.morning||'06:30'; $('cal_t_day').value=sch.day||'08:30'; $('cal_t_art').value=sch.art||'21:00';})();
+  $('cal_t_morning').value=sch.morning||''; $('cal_t_day').value=sch.day||'08:30'; $('cal_t_art').value=sch.art||'21:00';})();
 $('calendar_weekend_morning').checked=!!cfg.calendar_weekend_morning;
 $('calendar_weather').checked=cfg.calendar_weather!==false;
 $('cal_claude').checked=(cfg.calendar_labels||'claude')==='claude';

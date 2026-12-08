@@ -42,7 +42,9 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   Today in detail in the morning, then the week and a two-week grid (past days crossed off) alternating across the
   pieces the TV's slideshow cycles, then art only. Every event shows; the pictures grow or
   tighten to fit. While it's on, the 15-minute job changes the picture itself (the TV's own slideshow
-  shows a "date uploaded" badge on every change) and logs every run to calendar_log.tsv. Events come from the Mac's Calendar
+  shows a "date uploaded" badge on every change) and logs every run to calendar_log.tsv.
+  A one-minute knock on the TV's art port brings the wall up to date as soon as the TV
+  wakes, and the morning layout can be switched off (leave its time blank). Events come from the Mac's Calendar
   app (EventKit) or a JSON file; plain rules decide what shows (per-calendar off / full /
   one line a day, keep-off words, duplicates merged, names in titles pick colours); Claude
   optionally shortens titles into labels, cached per title. With the calendar on, every

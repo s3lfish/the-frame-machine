@@ -265,6 +265,8 @@ LAST_PIECES = []                            # meta of pieces prepped this run (f
 # The family calendar: clean (calendar-free) copies of the pieces on the TV, so the calendar
 # can be redrawn on them without fetching new art, and what was last drawn.
 CAL_STATE = os.path.join(CFG, "calendar_state.json")
+CAL_TICK = os.path.join(CFG, "calendar_tick.json")  # when the last full check ran, and whether the TV was up
+CAL_EVERY_SEC = 15 * 60                              # a full check (redraw or next picture) this often
 CAL_LOG = os.path.join(CFG, "calendar_log.tsv")      # one line per calendar job, for judging how
                                                      # dependable the TV is (config calendar_log moves it)
 CAL_CLEAN = os.path.join(CFG, "calendar_clean")
@@ -2367,10 +2369,52 @@ def calendar_commit(state):
     except Exception:
         pass
 
+_seen_ip = None                                       # set by _calendar_refresh once it finds the TV
+
+
 def calendar_refresh(args):
-    """--calendar-refresh (run every 15 minutes): redraw the calendar on the pieces already on
-    the TV when what it should show has changed: a new event, a new day, or the next layout
-    in the day's schedule. Never wakes the TV and never interrupts someone watching."""
+    """--calendar-refresh (run every minute): a cheap knock on the TV's art port. The full
+    check (redraw when what it should show has changed, otherwise the next picture) runs every
+    15 minutes, and straight away when the TV wakes up, so a TV that slept through the night
+    doesn't show yesterday for long. Never wakes the TV and never interrupts someone watching."""
+    try:
+        tick = json.load(open(CAL_TICK))
+    except Exception:
+        tick = {}
+    now = time.time()
+    due = args.force or now - tick.get("last_job", 0) >= CAL_EVERY_SEC - 30
+    ip = tick.get("ip")
+    if ip and not args.force:
+        up, was_up = _port_open(ip, 8002, timeout=2), tick.get("up", True)
+        if up != was_up:
+            _cal_log("awake" if up else "asleep", "art port open" if up else "art port closed")
+            tick["up"] = up
+            _save_tick(tick)
+        if up and not was_up:
+            due = True                       # just woke: bring the wall up to date now
+        elif not up and not due:
+            return                           # asleep: the 15-minute check still tries, in case its IP moved
+        elif up and not due:
+            return
+    elif not due:
+        return
+    tick["last_job"] = now
+    _save_tick(tick)
+    _calendar_job(args)
+    if _seen_ip:
+        tick.update(ip=_seen_ip, up=True)
+        _save_tick(tick)
+
+
+def _save_tick(tick):
+    try:
+        with open(CAL_TICK, "w") as f:
+            json.dump(tick, f)
+    except OSError:
+        pass
+
+
+def _calendar_job(args):
     lock = _cal_lock(wait=False)
     if lock is None:
         print("An art change is under way; the calendar waits for the next check.")
@@ -2409,6 +2453,8 @@ def _calendar_refresh(args):
     try:
         art = open_art(args, ip)
         mode = str(art.get_artmode()).strip().lower()
+        global _seen_ip
+        _seen_ip = ip
     except Exception as e:               # can't tell what's on screen: change nothing
         return ("unreachable", f"art channel: {e}")
     if mode != "on" and not args.force:

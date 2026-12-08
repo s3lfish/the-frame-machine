@@ -381,11 +381,14 @@ class CarriedOnUploads(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="frame-cal-push-")
-        self.saved = {k: getattr(fp, k) for k in ("CFG", "CAL_STATE", "CAL_CLEAN", "TMP", "STATE", "CAL_LOG")}
+        self.saved = {k: getattr(fp, k) for k in ("CFG", "CAL_STATE", "CAL_CLEAN", "TMP", "STATE", "CAL_LOG",
+                                                  "CAL_TICK", "CAL_EVERY_SEC", "_port_open")}
         fp.CFG = self.tmp
         fp.CAL_STATE = os.path.join(self.tmp, "calendar_state.json")
         fp.STATE = os.path.join(self.tmp, "uploaded.json")
         fp.CAL_LOG = os.path.join(self.tmp, "calendar_log.tsv")
+        fp.CAL_TICK = os.path.join(self.tmp, "calendar_tick.json")
+        fp._seen_ip = None
         fp.CAL_CLEAN = os.path.join(self.tmp, "calendar_clean")
         fp.TMP = os.path.join(self.tmp, "tmp")
         src = os.path.join(self.tmp, "events.json")
@@ -438,16 +441,27 @@ class CarriedOnUploads(unittest.TestCase):
         fp.locate_frame = lambda args: "10.0.0.2"
         fp.open_art = lambda args, ip: Art()
         fp.calendar_plan = lambda cfg: plan
+        port = {"open": True}
+        fp._port_open = lambda *a, **k: port["open"]
+        args = type("A", (), {"force": False})()
         try:
             st = fp._cal_state(); st["sig"] = f"{plan['sig']}:0"; fp._cal_save(st)   # nothing new
+            fp.CAL_EVERY_SEC = 0                                             # every knock is due
             for _ in range(3):
-                fp.calendar_refresh(type("A", (), {"force": False})())
+                fp.calendar_refresh(args)
+            fp.CAL_EVERY_SEC = 15 * 60                                       # now only on schedule...
+            fp.calendar_refresh(args)                                        # not due: nothing
+            port["open"] = False
+            fp.calendar_refresh(args)                                        # TV falls asleep
+            fp.calendar_refresh(args)
+            port["open"] = True
+            fp.calendar_refresh(args)                                        # ...or when it wakes
         finally:
             fp.load_config, fp.locate_frame, fp.open_art, fp.calendar_plan = saved
-        self.assertEqual(Art.shown, ["MY_2", "MY_1", "MY_2"])                # takes turns
+        self.assertEqual(Art.shown, ["MY_2", "MY_1", "MY_2", "MY_1"])        # takes turns
         self.assertEqual(Art.slideshow, [0])                                 # TV slideshow off, once
         lines = open(fp.CAL_LOG).read().splitlines()
-        self.assertEqual([l.split("\t")[1] for l in lines], ["rotate"] * 3)
+        self.assertEqual([l.split("\t")[1] for l in lines], ["rotate"] * 3 + ["asleep", "awake", "rotate"])
 
     def test_an_unreachable_tv_is_logged_not_fatal(self):
         out, state = fp.calendar_uploads([self.piece(1)], [{}], self.cfg, keep=1)
