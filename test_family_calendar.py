@@ -7,7 +7,7 @@ way frame_push carries the calendar on the pieces it uploads. No network, no TV,
 Every event here is made up.
 """
 
-import datetime as dt, json, os, tempfile, unittest, warnings
+import argparse, datetime as dt, json, os, tempfile, unittest, warnings
 
 _HOME = tempfile.mkdtemp(prefix="frame-cal-home-")
 os.environ["HOME"] = _HOME
@@ -493,6 +493,58 @@ class CarriedOnUploads(unittest.TestCase):
         out2, state2 = fp.calendar_uploads([self.piece(2)], [{}], self.cfg, keep=2)
         fp.calendar_discard(state2)
         self.assertEqual(sorted(os.listdir(fp.CAL_CLEAN)), before)
+
+    def test_an_art_change_cut_short_keeps_the_set_already_on_the_tv(self):
+        """2026-12-09: the TV blanked mid-upload, 2 of 6 went up, and the plain-art branch
+        kept a short list and switched the TV's own slideshow on ("piece 2 of 2")."""
+        out, state = fp.calendar_uploads([self.piece(1), self.piece(2), self.piece(3)], [{}] * 3,
+                                         self.cfg, keep=3)
+        fp.calendar_commit(state)
+        json.dump(["MY_1", "MY_2", "MY_3"], open(fp.STATE, "w"))
+        before_state, before_clean = fp._cal_state(), sorted(os.listdir(fp.CAL_CLEAN))
+
+        class Art:
+            sent, deleted, slideshow, shown = [], [], [], []
+            def upload(self, data, **kw):
+                if len(Art.sent) >= 2:
+                    raise OSError(60, "Operation timed out")
+                Art.sent.append(f"MY_{10 + len(Art.sent)}")
+                return Art.sent[-1]
+            def delete_list(self, ids): Art.deleted.extend(ids)
+            def select_image(self, cid, show=True): Art.shown.append(cid)
+            def set_slideshow_status(self, **kw): Art.slideshow.append(kw)
+            def get_slideshow_status(self): return {"value": "off"}
+
+        new = [self.piece(4), self.piece(5), self.piece(6)]
+        def gather(args, mat, count):
+            fp.LAST_PIECES[:] = [{"id": f"x:{n}"} for n in range(count)]
+            return new[:count]
+        names = ("load_config", "locate_frame", "open_art", "_gather", "purge_banned", "tv_in_use",
+                 "calendar_plan", "record_shown")
+        saved = {k: getattr(fp, k) for k in names}
+        plan = fp.calendar_plan(self.cfg)
+        fp.load_config = lambda: self.cfg
+        fp.locate_frame = lambda args: "10.0.0.2"
+        fp.open_art = lambda args, ip: Art()
+        fp._gather, fp.purge_banned, fp.tv_in_use = gather, lambda art: [], lambda art: False
+        fp.calendar_plan = lambda cfg: plan
+        fp.record_shown = lambda ids: None
+        args = argparse.Namespace(mat="black", preview=None, files=None, force=False, no_wake=True,
+                                  fetch=3, keep=3, upload_retries=1, no_select=False, replace=True,
+                                  slideshow=3, no_record=False, mac="00:00:00:00:00:00")
+        try:
+            with self.assertRaises(RuntimeError) as e:
+                fp.run(args)
+        finally:
+            for k, v in saved.items():
+                setattr(fp, k, v)
+        self.assertIn("2 of 3", str(e.exception))
+        self.assertEqual(Art.deleted, ["MY_10", "MY_11"])                 # the part set is taken back
+        self.assertEqual((Art.slideshow, Art.shown), ([], []))           # TV slideshow left off
+        self.assertEqual(json.load(open(fp.STATE)), ["MY_1", "MY_2", "MY_3"])
+        self.assertEqual(fp._cal_state(), before_state)
+        self.assertEqual(sorted(os.listdir(fp.CAL_CLEAN)), before_clean)
+        self.assertIn("\tart change failed\t", open(fp.CAL_LOG).read())
 
     def test_a_refresh_waits_its_turn_while_an_art_change_holds_the_lock(self):
         held = fp._cal_lock(wait=True)

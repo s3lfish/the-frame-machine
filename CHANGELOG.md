@@ -50,7 +50,9 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   optionally shortens titles into labels, cached per title. With the calendar on, every
   kept piece is redrawn and re-sent when the wall should change, so the slideshow never
   shows an out-of-date calendar. Fonts (Cormorant Garamond, Inter; OFL) are bundled in
-  `fonts/`. (2026-12-08)
+  `fonts/`. (2026-12-08) An art change that only partly uploads (the TV dropped out
+  mid-way) now takes back what went up and keeps the set already on the TV, instead of
+  leaving a short set and switching the TV's own slideshow on. (2026-12-09)
 - **Apple TV aerials** source (`--source aerial`): a still from one of Apple's aerial
   screen-saver films (Greenland, the Golden Gate in fog, the ISS over Korea at night…), the
   same films the Aerial Views app plays on an Android TV. Art Mode only shows stills, so ffmpeg

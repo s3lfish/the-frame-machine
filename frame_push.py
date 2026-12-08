@@ -2354,6 +2354,17 @@ def calendar_discard(state):
             except Exception:
                 pass
 
+def calendar_abandon(art, ids, state, wanted):
+    """An art change whose upload only partly went through while the calendar is on: delete
+    the pieces that did go up (best effort), drop their clean copies, and log it. The TV keeps
+    the set it had, so the calendar job carries on rotating it until the next art change."""
+    if ids:
+        _delete_ids(art, ids)
+    calendar_discard(state)
+    print(f"Only {len(ids)} of {wanted} pieces went up; keeping the ones already on the TV.",
+          file=sys.stderr)
+    _cal_log("art change failed", f"{len(ids)} of {wanted} uploaded; kept the pieces already on the TV")
+
 def calendar_commit(state):
     """After a successful upload: remember what's on the TV and drop clean copies it no longer has."""
     if not state:
@@ -2674,6 +2685,14 @@ def run(args):
                 except Exception:
                     pass
         time.sleep(0.5)
+    if cal_state and len(ids) < len(upaths):
+        # A part set (the TV dropped out mid-upload) would leave fewer pieces than the calendar
+        # job expects, and the plain-art branch below would switch the TV's own slideshow on.
+        # Take back what went up, keep the set already on the TV, and let the next run retry.
+        calendar_abandon(art, ids, cal_state, len(upaths))
+        cal_lock.close()
+        raise RuntimeError(f"Only {len(ids)} of {len(upaths)} pieces went up (the TV stopped answering); "
+                           "kept the pieces already on the TV.")
     if not ids:
         raise RuntimeError("All uploads failed (intermittent art-channel errors). Try re-running.")
 
@@ -2684,9 +2703,6 @@ def run(args):
         art.select_image(ids[0], show=True)
         print(f"Displaying {ids[0]}")
 
-    if cal_state and len(ids) < len(upaths):
-        calendar_discard(cal_state)          # a partial set: leave the calendar state as it was
-        cal_state = None
     calendar_commit(cal_state)
 
     # With the calendar on, every kept piece was redrawn and re-sent, so older uploads carry an
