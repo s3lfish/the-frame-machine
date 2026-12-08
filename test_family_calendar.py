@@ -341,6 +341,22 @@ class Pictures(unittest.TestCase):
             self.assertEqual(img.size, (3840, 2160))
             self.assertEqual(img.mode, "RGB")
 
+    def test_a_ridiculously_busy_calendar_still_draws_and_says_how_many_more(self):
+        cfg = config()
+        events = []
+        for day in range(35):
+            d = dt.date(2026, 12, 8) + dt.timedelta(days=day)
+            events += [ev(f"Thing {n}", "Mia", f"{d}T{8 + n % 12:02d}:00", f"{d}T{8 + n % 12:02d}:30")
+                       for n in range(25)]
+            events.append(ev(f"Stay {day}", "Home", str(d), str(d + dt.timedelta(days=2)), True))
+        art = Image.new("RGB", (1920, 1080), (120, 160, 200))
+        for when, idx in ((dt.datetime(2026, 12, 8, 7), 0), (dt.datetime(2026, 12, 8, 12), 0),
+                          (dt.datetime(2026, 12, 8, 12), 1)):
+            plan = fc.prepare(cfg, tempfile.mkdtemp(), now=when, events=events)
+            self.assertEqual(fc.overlay(art, plan, cfg, index=idx).size, (3840, 2160))
+        self.assertEqual([i["label"] for i in fc._fit_count([{"label": str(n)} for n in range(5)], 3)],
+                         ["0", "1", "+3 more"])
+
     def test_the_bundled_fonts_load(self):
         for (kind, weight) in fc.FONT_FILES:
             f = fc.font(kind, 20, weight)

@@ -640,6 +640,7 @@ def _rank(i):
 
 
 MORNING_COLUMNS = 5
+MORNING_BOTTOM = 560                      # compact columns stop here, leaving room for tomorrow
 
 
 def morning_view(items, cfg, today):
@@ -669,7 +670,18 @@ def _backdrop(i, start, end):
 # Every stay and every event is shown. The week picture grows upwards to fit what the week
 # holds (taller is fine: a child's stays between homes are always there), and past this many
 # rows of events it tightens the rows instead of growing further.
-WEEK_LANES, WEEK_ROWS = 12, 6
+WEEK_LANES, WEEK_ROWS = 6, 6
+WEEK_MIN_ROW = 15                         # past this the rows stop shrinking and "+N more" appears
+
+
+def _fit_count(items, n):
+    """At most n entries; when some don't fit, the last one says how many more there are."""
+    n = max(1, int(n))
+    if len(items) <= n:
+        return items
+    more = len(items) - n + 1
+    return items[:n - 1] + [{"label": f"+{more} more", "short": f"+{more}", "who": HOME_KEY,
+                              "kind": "more", "title": ""}]
 
 
 def _day_order(i):
@@ -690,7 +702,8 @@ def week_view(items, today, days=7):
         picks = sorted((i for i in on_day(items, d) if i["kind"] in ("allday", "timed")),
                        key=_day_order)
         cols.append({"date": d, "items": picks})
-    return {"start": today, "days": cols, "spans": [s for _, s in bars], "bars": bars, "notes": notes}
+    return {"start": today, "days": cols, "spans": [s for _, s in bars], "bars": bars, "notes": notes,
+            "hidden_stays": len(spans) - len(bars)}
 
 
 def _pack(spans, lanes_n):
@@ -706,6 +719,9 @@ def _pack(spans, lanes_n):
                 placed.append((ln, s))
                 break
     return placed
+
+
+MONTH_LANES = 4
 
 
 def month_view(items, today, weeks=5):
@@ -729,7 +745,8 @@ def month_view(items, today, weeks=5):
             evs = [] if d < today else sorted(
                 (i for i in on_day(items, d) if i["kind"] in ("allday", "timed", "line")), key=_day_order)
             days.append({"date": d, "items": evs, "past": d < today})
-        rows.append({"start": w0, "days": days, "bars": _pack(here, 12)})
+        bars = _pack(here, MONTH_LANES)
+        rows.append({"start": w0, "days": days, "bars": bars, "hidden_stays": len(here) - len(bars)})
     return {"start": start, "today": today, "rows": rows, "notes": notes}
 
 
@@ -828,9 +845,12 @@ def draw_week(art, view, folks, place=""):
     as the week needs: up to WEEK_LANES rows of stays and WEEK_ROWS events a day."""
     img = _base(art)
     n = len(view["days"])
-    rows = max([1] + [len(day["items"]) for day in view["days"]])
     lanes = 1 + max([-1] + [ln for ln, _ in view["bars"]])
-    row_h = 26 if rows <= WEEK_ROWS else max(15, 26 * WEEK_ROWS / rows)
+    room = 680 - 10 - 40 - 18 - 36 - lanes * 30 - 4            # the panel may reach y=40
+    fits = max(1, int(room // WEEK_MIN_ROW))
+    view = dict(view, days=[dict(day, items=_fit_count(day["items"], fits)) for day in view["days"]])
+    rows = max([1] + [len(day["items"]) for day in view["days"]])
+    row_h = 26 if rows <= WEEK_ROWS else max(WEEK_MIN_ROW, 26 * WEEK_ROWS / rows)
     f_item = font("sans", 15 if row_h >= 26 else max(10, round(row_h * 0.58)))
     items_y = 680 - rows * row_h - 10        # with two of each this is the original layout
     spans_y = items_y - lanes * 30 - 4
@@ -861,6 +881,9 @@ def draw_week(art, view, folks, place=""):
             rrect(d, (x + 8, y + 2, x + 12, y + row_h * 0.7), 2, rgb(colour_for(it["who"], folks)))
             text(d, (x + 19, y), fit_label(d, it, f_item, (colw - 30) * S), f_item, CREAM)
             y += row_h
+    if view.get("hidden_stays"):
+        text(d, (1236, spans_y - 18), f"+{view['hidden_stays']} more stays", font("sans", 12, 600),
+             MUTED_DARK, anchor="ra")
     for lane, sp in view["bars"]:
         a = max(0, (sp["first"] - view["start"]).days)
         b = min(n - 1, (sp["last"] - view["start"]).days)
@@ -911,6 +934,8 @@ def draw_month(art, view, folks, place=""):
     fixed = sum(28 + ln * 17 for ln in lanes_of)
     step = max(11, min(17, (gy1 - gy0 - fixed) / max(1, sum(most_of))))
     needs = [28 + ln * 17 + m * step for ln, m in zip(lanes_of, most_of)]
+    if sum(needs) > gy1 - gy0:               # a very busy month: shrink every row to fit, then
+        needs = [h * (gy1 - gy0) / sum(needs) for h in needs]      # cells say "+N more"
     spare = max(0, (gy1 - gy0 - sum(needs)) / len(rows))
     f_ev = font("sans", max(9, min(13, round(step * 0.78))))
     line = (246, 241, 232, 36)
@@ -939,9 +964,12 @@ def draw_month(art, view, folks, place=""):
             rrect(d, (x0, y0, x1, y0 + 15), 4, rgb(colour_for(sp["who"], folks)))
             text(d, (x0 + 5, y0 + 2), fit_label(d, sp, f_bar, (x1 - x0 - 10) * S), f_bar, INK)
         ey = ry + 26 + lanes * 17
+        if r.get("hidden_stays"):
+            text(d, (left + width - 6, ry + 5), f"+{r['hidden_stays']} more stays", font("sans", 11, 600),
+                 MUTED_DARK, anchor="ra")
         for k, day in enumerate(r["days"]):
             x = left + k * colw
-            for m, it in enumerate(day["items"]):
+            for m, it in enumerate(_fit_count(day["items"], (ry + rh - 3 - ey) // step)):
                 y = ey + m * step
                 rrect(d, (x + 7, y + 2, x + 10, y + step * 0.8), 1.5, rgb(colour_for(it["who"], folks)))
                 text(d, (x + 14, y), fit_label(d, it, f_ev, (colw - 20) * S), f_ev, CREAM)
@@ -987,6 +1015,8 @@ def draw_morning(art, view, folks, place="", weather=None):
         text(d, (cx + 34, y + 1), col["name"], font("sans", 19, 600), ink)
         yy = y + 44
         shown = col["items"] or [{"label": "Nothing booked", "time": "", "kind": "none"}]
+        if compact:
+            shown = _fit_count(shown, (MORNING_BOTTOM - yy) // 30)
         for it in shown:
             t = it.get("time") or ("All day" if it["kind"] in ("allday", "span") else "")
             if compact:
