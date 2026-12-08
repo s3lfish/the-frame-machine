@@ -178,7 +178,8 @@ HELPER_NAME = "FrameCalendar.app"
 HELPER_ID = "com.frameart.calendar-reader"
 HELPER_WHY = "The Frame Machine reads your calendars to draw the family calendar on your TV."
 EXPORT_NAME = "calendar_events.json"
-EXPORT_BACK, EXPORT_AHEAD = 1, 40          # days either side of today the reader exports
+EXPORT_BACK, EXPORT_AHEAD = 7, 40          # days either side of today the reader exports (back to
+                                           # this Monday, for the crossed-off days in the month)
 
 
 def helper_path(cfg_dir):
@@ -728,26 +729,26 @@ MONTH_WEEKS = 4      # this week and the next three: five rows made every event 
 
 
 def month_view(items, today, weeks=MONTH_WEEKS):
-    """Picture B: a wall-calendar grid of `weeks` weeks from this Monday, every event in its day."""
+    """Picture B: a wall-calendar grid of `weeks` weeks from this Monday, every event in its day.
+    Days already gone keep their events and are crossed off, like a paper calendar."""
     start = today - dt.timedelta(days=today.weekday())
     end = start + dt.timedelta(days=7 * weeks - 1)
-    live = [i for i in items if i["kind"] == "span" and i["last"] >= today and i["first"] <= end]
-    notes = [i for i in live if _backdrop(i, today, end)]
-    spans = sorted((i for i in live if not _backdrop(i, today, end)),
+    live = [i for i in items if i["kind"] == "span" and i["last"] >= start and i["first"] <= end]
+    notes = [i for i in live if _backdrop(i, start, end)]
+    spans = sorted((i for i in live if not _backdrop(i, start, end)),
                    key=lambda i: (-i.get("weight", 1), i["first"]))
     rows = []
     for w in range(weeks):
         w0 = start + dt.timedelta(days=7 * w)
         w1 = w0 + dt.timedelta(days=6)
-        lo = max(w0, today)
+        lo = w0
         here = [dict(s_, first=max(s_["first"], lo), last=min(s_["last"], w1))
                 for s_ in spans if s_["last"] >= lo and s_["first"] <= w1]
         days = []
         for k in range(7):
             d = w0 + dt.timedelta(days=k)
-            evs = [] if d < today else sorted(
-                (i for i in on_day(items, d) if i["kind"] in ("allday", "timed")), key=_day_order)
-            lines = [] if d < today else [i for i in on_day(items, d) if i["kind"] == "line"]
+            evs = sorted((i for i in on_day(items, d) if i["kind"] in ("allday", "timed")), key=_day_order)
+            lines = [i for i in on_day(items, d) if i["kind"] == "line"]
             days.append({"date": d, "items": evs, "lines": lines, "past": d < today})
         bars = _pack(here, MONTH_LANES)
         rows.append({"start": w0, "days": days, "bars": bars, "hidden_stays": len(here) - len(bars)})
@@ -971,7 +972,7 @@ def draw_month(art, view, folks, place=""):
                 f_ln = font("sans", 11, 600)
                 words = " · ".join(i["label"] for i in day["lines"])
                 text(d, (nx, ry + 7), fit(d, words, f_ln, (x + colw - 6 - nx) * S), f_ln,
-                     rgb(colour_for(day["lines"][0]["who"], folks)))
+                     rgb(colour_for(day["lines"][0]["who"], folks), 110 if day["past"] else 255))
         lanes = 1 + max([-1] + [ln for ln, _ in r["bars"]])
         f_bar = font("sans", 11, 600)
         for ln, sp in r["bars"]:
@@ -987,10 +988,16 @@ def draw_month(art, view, folks, place=""):
                  MUTED_DARK, anchor="ra")
         for k, day in enumerate(r["days"]):
             x = left + k * colw
+            dim = 110 if day["past"] else 255
             for m, it in enumerate(_fit_count(day["items"], (ry + rh - 2 - ey) // step)):
                 y = ey + m * step
-                rrect(d, (x + 7, y + 2, x + 10, y + step * 0.8), 1.5, rgb(colour_for(it["who"], folks)))
-                text(d, (x + 14, y), fit_label(d, it, f_ev, (colw - 20) * S), f_ev, CREAM)
+                rrect(d, (x + 7, y + 2, x + 10, y + step * 0.8), 1.5, rgb(colour_for(it["who"], folks), dim))
+                text(d, (x + 14, y), fit_label(d, it, f_ev, (colw - 20) * S), f_ev, CREAM[:3] + (dim,))
+            if day["past"]:                  # crossed off
+                for a, b in (((x + 6, ry + 6), (x + colw - 6, ry + rh - 6)),
+                             ((x + colw - 6, ry + 6), (x + 6, ry + rh - 6))):
+                    d.line([(round(a[0] * S), round(a[1] * S)), (round(b[0] * S), round(b[1] * S))],
+                           fill=(246, 241, 232, 120), width=round(2 * S))
     return img
 
 
@@ -1110,7 +1117,7 @@ def forecast_line(lat, lon, get=None):
 
 # ----------------------------------------------------------------------------- the whole job
 
-DRAW_VERSION = 2     # bump when the pictures' design changes, so the TV is redrawn
+DRAW_VERSION = 3     # bump when the pictures' design changes, so the TV is redrawn
 
 
 def signature(layout, today, items):
@@ -1129,7 +1136,8 @@ def prepare(cfg, cfg_dir, now=None, events=None, post=None):
     if layout == "art":
         return {"layout": "art", "today": today, "items": [], "sig": signature("art", today, [])}
     if events is None:
-        events = read_events(cfg, today, today + dt.timedelta(days=35), cfg_dir)
+        monday = today - dt.timedelta(days=today.weekday())     # the month shows this week whole
+        events = read_events(cfg, monday, today + dt.timedelta(days=35), cfg_dir)
     items = label_items(build_items(events, cfg), cfg, cfg_dir, post)
     return {"layout": layout, "today": today, "items": items, "sig": signature(layout, today, items)}
 

@@ -256,7 +256,7 @@ class Views(unittest.TestCase):
         self.assertEqual(today[0]["title"], "Cleaner")                       # all day first, then by time
         self.assertNotIn("line", [i["kind"] for i in today])
 
-    def test_the_month_starts_monday_lists_everything_and_skips_past_days(self):
+    def test_the_month_starts_monday_lists_everything_and_crosses_off_past_days(self):
         evs = [ev(f"Stay {n}", "Home", (TUE + dt.timedelta(days=n * 3)).isoformat(),
                   (TUE + dt.timedelta(days=n * 3 + 6)).isoformat(), True) for n in range(8)]
         evs += [ev("Yesterday", "Home", "2026-12-07T09:00", "2026-12-07T10:00"),
@@ -266,7 +266,8 @@ class Views(unittest.TestCase):
         v = fc.month_view(items, TUE)
         self.assertEqual(v["start"], dt.date(2026, 12, 7))
         first = v["rows"][0]["days"]
-        self.assertEqual(first[0]["items"], [])                              # Monday is past
+        self.assertTrue(first[0]["past"])                                     # Monday is crossed off
+        self.assertEqual([i["title"] for i in first[0]["items"]], ["Yesterday"])  # but keeps its events
         self.assertEqual([i["title"] for i in first[3]["items"]], ["Swim"])
         self.assertEqual([i["title"] for i in first[3]["lines"]], ["Alex at work"])   # beside the date
         placed = [s["title"] for r in v["rows"] for _, s in r["bars"]]
