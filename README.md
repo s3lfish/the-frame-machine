@@ -223,9 +223,10 @@ gives the broad shape.
 - **06:30 to 08:30, today in detail.** A paper panel beside a slice of the art: a column per
   person, the weather and what to wear, and tomorrow's first things. Weekends skip it unless
   you turn it on.
-- **08:30 to 21:00, the week and the next five weeks.** The pieces the TV's slideshow cycles
-  alternate between the week at a glance (each day's one or two highlights, stays and trips
-  as labelled bars) and a five-week timeline (stretches as bars, big days as markers).
+- **08:30 to 21:00, the week and the month.** The pieces the TV's slideshow cycles alternate
+  between the week at a glance along the bottom and a month grid over most of the art. Both
+  show every event and every stay, growing or tightening to fit. Set the number of pictures
+  to an even number (six works well) so each view gets half.
 - **After 21:00, art only.**
 
 The times are yours to set in the panel. Every 15 minutes a small job checks whether the

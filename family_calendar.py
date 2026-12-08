@@ -17,7 +17,7 @@ Three steps, kept apart on purpose:
 
 Then the pictures: a morning layout (today in detail), and two daytime layouts that
 alternate across the pieces the TV's slideshow rotates (the week at a glance, and the next
-five weeks as one timeline). Everything is drawn at the Frame's 3840x2160.
+month as a grid, every event in its day). Everything is drawn at the Frame's 3840x2160.
 """
 
 import datetime as dt
@@ -462,7 +462,7 @@ def fallback_weight(item):
     return 2 if item["kind"] in ("span", "allday") else 1
 
 
-LABEL_VERSION = 2            # bump when LABEL_PROMPT changes, so titles are labelled afresh
+LABEL_VERSION = 3            # bump when LABEL_PROMPT changes, so titles are labelled afresh
 
 
 def _cache_key(item, household=""):
@@ -498,8 +498,8 @@ by the first name given in the household list.
 - short: the same at most 12 characters, for narrow spaces ("Alex away", "Sam's 40th").
 - weight: 3 = a big day the whole family plans around (a family birthday, a public holiday, \
 guests staying, a trip or a parent away); 2 = a notable family event (a party, a visit, \
-an outing); 1 = routine (bins, a regular lesson, a weekly visit); 0 = not for the wall \
-(work admin, reminders to self).
+an outing); 1 = routine (bins, a regular lesson, a weekly visit); 0 = least important \
+(work admin, reminders to self). Every event is shown; the weight only orders them.
 
 Reply with only a JSON array, one object per event, in this form:
 [{{"id": "...", "label": "...", "short": "...", "weight": 2}}]
@@ -644,7 +644,7 @@ MORNING_COLUMNS = 5
 
 def morning_view(items, cfg, today):
     folks = people(cfg)
-    todays = [i for i in on_day(items, today) if i.get("weight", 1) > 0]
+    todays = on_day(items, today)
     cols = []
     for p in folks:
         mine = sorted((i for i in todays if i["who"] == p["key"]),
@@ -655,8 +655,8 @@ def morning_view(items, cfg, today):
     home = sorted((i for i in todays if i["who"] not in shown),     # shared, or past the last column
                   key=lambda i: (i["kind"] not in ("span", "allday"), i.get("sort") or dt.time()))
     tomorrow = today + dt.timedelta(days=1)
-    nxt = sorted((i for i in on_day(items, tomorrow) if i.get("weight", 1) > 0 and i["kind"] != "line"
-                  and not (i["kind"] == "span" and i["first"] < tomorrow)), key=_rank)[:4]
+    nxt = sorted((i for i in on_day(items, tomorrow) if i["kind"] != "line"
+                  and not (i["kind"] == "span" and i["first"] < tomorrow)), key=_rank)
     nxt.sort(key=lambda i: (i["kind"] == "timed", i.get("sort") or dt.time()))
     return {"date": today, "columns": cols, "home": home, "tomorrow": nxt}
 
@@ -666,15 +666,20 @@ def _backdrop(i, start, end):
     return i["first"] <= start and i["last"] >= end
 
 
-# The week picture grows upwards to fit what the week holds, up to these limits: taller
-# is fine, since a child's stays between homes are always there.
-WEEK_LANES, WEEK_ROWS = 3, 4
+# Every stay and every event is shown. The week picture grows upwards to fit what the week
+# holds (taller is fine: a child's stays between homes are always there), and past this many
+# rows of events it tightens the rows instead of growing further.
+WEEK_LANES, WEEK_ROWS = 12, 6
+
+
+def _day_order(i):
+    """Within a day: all-day things first, then by time."""
+    return (0 if i["kind"] in ("span", "allday") else 1, i.get("sort") or dt.time(), -i.get("weight", 1))
 
 
 def week_view(items, today, days=7):
     end = today + dt.timedelta(days=days - 1)
-    live = [i for i in items if i["kind"] == "span" and i["last"] >= today
-            and i["first"] <= end and i.get("weight", 1) > 0]
+    live = [i for i in items if i["kind"] == "span" and i["last"] >= today and i["first"] <= end]
     notes = [i for i in live if _backdrop(i, today, end)]
     spans = sorted((i for i in live if not _backdrop(i, today, end)),
                    key=lambda i: (-i.get("weight", 1), i["first"]))
@@ -682,8 +687,8 @@ def week_view(items, today, days=7):
     cols = []
     for n in range(days):
         d = today + dt.timedelta(days=n)
-        picks = sorted((i for i in on_day(items, d) if i["kind"] in ("allday", "timed")
-                        and i.get("weight", 1) > 0), key=_rank)[:WEEK_ROWS]
+        picks = sorted((i for i in on_day(items, d) if i["kind"] in ("allday", "timed")),
+                       key=_day_order)
         cols.append({"date": d, "items": picks})
     return {"start": today, "days": cols, "spans": [s for _, s in bars], "bars": bars, "notes": notes}
 
@@ -703,17 +708,29 @@ def _pack(spans, lanes_n):
     return placed
 
 
-def weeks_view(items, today, days=35):
-    end = today + dt.timedelta(days=days - 1)
-    live = [i for i in items if i["kind"] == "span" and i["last"] >= today
-            and i["first"] <= end and i.get("weight", 1) > 0]
+def month_view(items, today, weeks=5):
+    """Picture B: a wall-calendar grid of `weeks` weeks from this Monday, every event in its day."""
+    start = today - dt.timedelta(days=today.weekday())
+    end = start + dt.timedelta(days=7 * weeks - 1)
+    live = [i for i in items if i["kind"] == "span" and i["last"] >= today and i["first"] <= end]
     notes = [i for i in live if _backdrop(i, today, end)]
     spans = sorted((i for i in live if not _backdrop(i, today, end)),
                    key=lambda i: (-i.get("weight", 1), i["first"]))
-    placed = _pack(spans, 3)
-    marks = sorted((i for i in items if i["kind"] in ("allday", "timed") and today <= i["first"] <= end
-                    and i.get("weight", 1) >= 3), key=lambda i: i["first"])
-    return {"start": today, "days": days, "bars": placed, "marks": marks, "notes": notes}
+    rows = []
+    for w in range(weeks):
+        w0 = start + dt.timedelta(days=7 * w)
+        w1 = w0 + dt.timedelta(days=6)
+        lo = max(w0, today)
+        here = [dict(s_, first=max(s_["first"], lo), last=min(s_["last"], w1))
+                for s_ in spans if s_["last"] >= lo and s_["first"] <= w1]
+        days = []
+        for k in range(7):
+            d = w0 + dt.timedelta(days=k)
+            evs = [] if d < today else sorted(
+                (i for i in on_day(items, d) if i["kind"] in ("allday", "timed", "line")), key=_day_order)
+            days.append({"date": d, "items": evs, "past": d < today})
+        rows.append({"start": w0, "days": days, "bars": _pack(here, 12)})
+    return {"start": start, "today": today, "rows": rows, "notes": notes}
 
 
 # ----------------------------------------------------------------------------- drawing helpers
@@ -811,9 +828,11 @@ def draw_week(art, view, folks, place=""):
     as the week needs: up to WEEK_LANES rows of stays and WEEK_ROWS events a day."""
     img = _base(art)
     n = len(view["days"])
-    rows = max([1] + [min(WEEK_ROWS, len(day["items"])) for day in view["days"]])
+    rows = max([1] + [len(day["items"]) for day in view["days"]])
     lanes = 1 + max([-1] + [ln for ln, _ in view["bars"]])
-    items_y = 680 - rows * 26 - 10           # with two of each this is the original layout
+    row_h = 26 if rows <= WEEK_ROWS else max(15, 26 * WEEK_ROWS / rows)
+    f_item = font("sans", 15 if row_h >= 26 else max(10, round(row_h * 0.58)))
+    items_y = 680 - rows * row_h - 10        # with two of each this is the original layout
     spans_y = items_y - lanes * 30 - 4
     head_y = spans_y - 36
     top = head_y - 18
@@ -838,11 +857,10 @@ def draw_week(art, view, folks, place=""):
         nx = x + 8 + d.textlength(name, font=fs) / S + 8
         text(d, (nx, head_y + 8), date, font("sans", 13), MUTED_DARK)
         y = items_y
-        for it in day["items"][:WEEK_ROWS]:
-            rrect(d, (x + 8, y + 2, x + 12, y + 18), 2, rgb(colour_for(it["who"], folks)))
-            f = font("sans", 15)
-            text(d, (x + 19, y), fit_label(d, it, f, (colw - 30) * S), f, CREAM)
-            y += 26
+        for it in day["items"]:
+            rrect(d, (x + 8, y + 2, x + 12, y + row_h * 0.7), 2, rgb(colour_for(it["who"], folks)))
+            text(d, (x + 19, y), fit_label(d, it, f_item, (colw - 30) * S), f_item, CREAM)
+            y += row_h
     for lane, sp in view["bars"]:
         a = max(0, (sp["first"] - view["start"]).days)
         b = min(n - 1, (sp["last"] - view["start"]).days)
@@ -863,61 +881,70 @@ def _note(spans):
     return f"{s['label']} until {s['last'].strftime('%-d %B')}"
 
 
-def draw_weeks(art, view, folks, place=""):
-    """Picture B: the next five weeks as one timeline."""
+def draw_month(art, view, folks, place=""):
+    """Picture B: the month as a grid over most of the art, every event in its day."""
     img = _base(art)
-    frost(img, (24, 492, 1256, 696))
+    top, bottom, left, width = 56, 696, 44, 1192
+    frost(img, (24, top, 1256, bottom))
     d = ImageDraw.Draw(img, "RGBA")
-    caption(d, (40, 470), place)
-    left, width, n = 44, 1192, view["days"]
-    dw = width / n
-    start = view["start"]
-    end = start + dt.timedelta(days=n - 1)
-    f_head = font("sans", 11, 600)
-    text(d, (44, 508), "THE NEXT FIVE WEEKS", f_head, MUTED_DARK)
+    caption(d, (40, top - 24), place)
+    today, rows = view["today"], view["rows"]
+    months = []
+    for r in rows:
+        for day in r["days"]:
+            if not day["past"] and day["date"].strftime("%B") not in months:
+                months.append(day["date"].strftime("%B"))
+    text(d, (left, top + 12), " · ".join(months[:2]), font("serif", 26, 600), (255, 255, 255, 255))
     note = _note(view["notes"])
     if note:
-        text(d, (1236, 508), fit(d, note, font("sans", 12), 600 * S), font("sans", 12), MUTED_DARK, anchor="ra")
-    top, bottom = 530, 680
-    for k in range(n):                       # weekends, then today
-        day = start + dt.timedelta(days=k)
-        if day.weekday() >= 5:
-            d.rectangle((round((left + k * dw) * S), round(top * S), round((left + (k + 1) * dw) * S),
-                         round(bottom * S)), fill=(246, 241, 232, 15))
-    rrect(d, (left, top, left + dw, bottom), 4, (246, 241, 232, 41))
-    text(d, (left + 4, top), "Today", font("sans", 12, 700), (255, 255, 255, 255))
-    f_mon = font("sans", 12, 600)
-    for k in range(1, n):
-        day = start + dt.timedelta(days=k)
-        if day.weekday() == 0:
-            x = left + k * dw
-            d.line([(round(x * S), round(top * S)), (round(x * S), round(bottom * S))], fill=(246, 241, 232, 72), width=S)
-            # The month is spelled out on the first Monday shown and the first of each new month.
-            label = day.strftime("Mon %-d %b") if (k < 7 or day.day <= 7) else str(day.day)
-            text(d, (x + 5, top), label, f_mon, (233, 226, 214, 255))
-    # Big days: two rows, each label placed where it doesn't run into the one before it.
-    f_mark = font("sans", 13)
-    rows_end = [-1e9, -1e9]
-    for m in view["marks"]:
-        k = (m["first"] - start).days
-        x = left + k * dw + 13
-        w = 12 + d.textlength(m["label"], font=f_mark) / S
-        row = next((r for r in (0, 1) if x > rows_end[r] + 10), None)
-        if row is None or x + w > left + width:
-            continue
-        y = top + 22 + row * 19
-        d.ellipse((round(x * S), round((y + 4.5) * S), round((x + 7) * S), round((y + 11.5) * S)), fill=CREAM)
-        text(d, (x + 12, y), m["label"], f_mark, CREAM)
-        rows_end[row] = x + w
-    f_bar = font("sans", 12, 600)
-    for lane, sp in view["bars"]:
-        a = max(0, (sp["first"] - start).days)
-        b = min(n - 1, (sp["last"] - start).days)
-        x0, x1 = left + a * dw + 1, left + (b + 1) * dw - 1
-        y0 = top + 64 + lane * 26
-        rrect(d, (x0, y0, x1, y0 + 22), 5, rgb(colour_for(sp["who"], folks)))
-        suffix = "" if sp["last"] <= end else f" until {sp['last'].strftime('%-d %b')}"
-        text(d, (x0 + 6, y0 + 4), fit_label(d, sp, f_bar, (x1 - x0 - 12) * S, suffix), f_bar, INK)
+        text(d, (left + width, top + 22), fit(d, note, font("sans", 12), 600 * S), font("sans", 12),
+             MUTED_DARK, anchor="ra")
+    colw = width / 7
+    f_wd = font("sans", 11, 600)
+    for k, name in enumerate(("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")):
+        text(d, (left + k * colw + 8, top + 50), name, f_wd, MUTED_DARK)
+    gy0, gy1 = top + 68, bottom - 12
+    # Rows take the height they need: one text size for the whole month (as large as fits,
+    # up to 17 design pixels a line), and any room left over shared out evenly.
+    lanes_of = [1 + max([-1] + [ln for ln, _ in r["bars"]]) for r in rows]
+    most_of = [max([0] + [len(day["items"]) for day in r["days"]]) for r in rows]
+    fixed = sum(28 + ln * 17 for ln in lanes_of)
+    step = max(11, min(17, (gy1 - gy0 - fixed) / max(1, sum(most_of))))
+    needs = [28 + ln * 17 + m * step for ln, m in zip(lanes_of, most_of)]
+    spare = max(0, (gy1 - gy0 - sum(needs)) / len(rows))
+    f_ev = font("sans", max(9, min(13, round(step * 0.78))))
+    line = (246, 241, 232, 36)
+    ry = gy0
+    for n, r in enumerate(rows):
+        rh = needs[n] + spare
+        if n:
+            ry += needs[n - 1] + spare
+        d.line([(round(left * S), round(ry * S)), (round((left + width) * S), round(ry * S))], fill=line, width=S)
+        for k, day in enumerate(r["days"]):
+            x = left + k * colw
+            if k:
+                d.line([(round(x * S), round(ry * S)), (round(x * S), round((ry + rh) * S))], fill=line, width=S)
+            if day["date"] == today:
+                rrect(d, (x + 2, ry + 2, x + colw - 2, ry + rh - 2), 6, (246, 241, 232, 34))
+            num = day["date"].strftime("%-d %b") if day["date"].day == 1 else str(day["date"].day)
+            colour = (150, 144, 136, 255) if day["past"] else ((255, 255, 255, 255) if day["date"] == today else CREAM)
+            text(d, (x + 8, ry + 5), num, font("sans", 13, 700 if day["date"] == today else 600), colour)
+        lanes = 1 + max([-1] + [ln for ln, _ in r["bars"]])
+        f_bar = font("sans", 11, 600)
+        for ln, sp in r["bars"]:
+            a = (sp["first"] - r["start"]).days
+            b = (sp["last"] - r["start"]).days
+            x0, x1 = left + a * colw + 3, left + (b + 1) * colw - 3
+            y0 = ry + 24 + ln * 17
+            rrect(d, (x0, y0, x1, y0 + 15), 4, rgb(colour_for(sp["who"], folks)))
+            text(d, (x0 + 5, y0 + 2), fit_label(d, sp, f_bar, (x1 - x0 - 10) * S), f_bar, INK)
+        ey = ry + 26 + lanes * 17
+        for k, day in enumerate(r["days"]):
+            x = left + k * colw
+            for m, it in enumerate(day["items"]):
+                y = ey + m * step
+                rrect(d, (x + 7, y + 2, x + 10, y + step * 0.8), 1.5, rgb(colour_for(it["who"], folks)))
+                text(d, (x + 14, y), fit_label(d, it, f_ev, (colw - 20) * S), f_ev, CREAM)
     return img
 
 
@@ -950,15 +977,26 @@ def draw_morning(art, view, folks, place="", weather=None):
     gap = 22
     cw = (width - gap * (len(cols) - 1)) / len(cols)
     col_bottom = y
+    # Every event shows. Up to four a person fit the roomy layout; more switch everyone to
+    # one line each, with the time in front.
+    compact = max([0] + [len(col["items"]) for col in cols]) > 4
     for c, col in enumerate(cols):
         cx = x + c * (cw + gap)
         rrect(d, (cx, y, cx + 26, y + 26), 13, rgb(col["colour"]))
         text(d, (cx + 13, y + 13), col["name"][:1], font("sans", 13, 700), INK, anchor="mm")
         text(d, (cx + 34, y + 1), col["name"], font("sans", 19, 600), ink)
         yy = y + 44
-        shown = col["items"][:4] or [{"label": "Nothing booked", "time": "", "kind": "none"}]
+        shown = col["items"] or [{"label": "Nothing booked", "time": "", "kind": "none"}]
         for it in shown:
             t = it.get("time") or ("All day" if it["kind"] in ("allday", "span") else "")
+            if compact:
+                f = font("sans", 16)
+                s_ = (t.split(" to ")[0] + "  " if t and t != "All day" else "") + it["label"]
+                d.rectangle((round(cx * S), round(yy * S), round((cx + 4) * S), round((yy + 20) * S)),
+                            fill=rgb(col["colour"]))
+                text(d, (cx + 12, yy), fit(d, s_, f, (cw - 14) * S), f, ink)
+                yy += 30
+                continue
             f = font("sans", 19)
             lines = _wrap2(d, it["label"], f, (cw - 16) * S)
             h = (20 if t else 0) + 25 * len(lines)
@@ -976,7 +1014,7 @@ def draw_morning(art, view, folks, place="", weather=None):
         text(d, (x, y), "Tomorrow", font("serif-italic", 28, 500), ink)
         parts = [((i.get("time") + " ") if i["kind"] == "timed" else "") + i["label"] for i in view["tomorrow"]]
         f = font("sans", 18)
-        for n, ln in enumerate(_wrap2(d, " · ".join(parts), f, width * S)):
+        for n, ln in enumerate(_wrap2(d, " · ".join(parts), f, width * S, max_lines=3)):
             text(d, (x, y + 40 + n * 26), ln, f, (74, 68, 61, 255))
     return img
 
@@ -1046,15 +1084,15 @@ def prepare(cfg, cfg_dir, now=None, events=None, post=None):
 
 
 def overlay(art, plan, cfg, index=0, place="", weather=None):
-    """Draw the planned layout over one piece. Daytime pieces alternate week (even index)
-    and five weeks (odd index), so the TV's slideshow shows both."""
+    """Draw the planned layout over one piece. Daytime pieces alternate the week (even index)
+    and the month (odd index), so the TV's slideshow shows both."""
     folks = people(cfg)
     if plan["layout"] == "morning":
         return draw_morning(art, morning_view(plan["items"], cfg, plan["today"]), folks, place, weather)
     if plan["layout"] == "day":
         if index % 2 == 0:
             return draw_week(art, week_view(plan["items"], plan["today"]), folks, place)
-        return draw_weeks(art, weeks_view(plan["items"], plan["today"]), folks, place)
+        return draw_month(art, month_view(plan["items"], plan["today"]), folks, place)
     return _base(art)
 
 

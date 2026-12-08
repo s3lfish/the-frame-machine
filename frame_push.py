@@ -2275,7 +2275,7 @@ def _weather_line(cfg):
 
 def _flip(plan, n_pieces, now=None):
     """With a single piece there is nothing to alternate across, so the day layout swaps
-    between the week and the five weeks every hour instead."""
+    between the week and the month every hour instead."""
     now = now or datetime.datetime.now()
     return (now.hour % 2) if (n_pieces == 1 and plan["layout"] == "day") else 0
 

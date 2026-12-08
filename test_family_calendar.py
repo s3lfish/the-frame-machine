@@ -241,24 +241,35 @@ class Views(unittest.TestCase):
         self.assertEqual([s["title"] for s in v["spans"]], ["Grandma staying"])
         self.assertEqual([s["title"] for s in v["notes"]], ["School holidays"])
 
-    def test_week_highlights_are_capped_and_skip_work_lines(self):
+    def test_the_week_shows_every_event_but_not_work_lines(self):
         items, _ = self.labelled([ev("Squad", "Alex work", "2026-12-08T08:00", "2026-12-08T09:00"),
                                   ev("Cleaner", "Home", "2026-12-08", all_day=True)] +
                                  [ev(f"Thing {n}", "Home", f"2026-12-08T1{n}:00", f"2026-12-08T1{n}:30")
-                                  for n in range(fc.WEEK_ROWS + 1)])
+                                  for n in range(fc.WEEK_ROWS + 3)])
         today = fc.week_view(items, TUE)["days"][0]["items"]
-        self.assertEqual(len(today), fc.WEEK_ROWS)
+        self.assertEqual(len(today), fc.WEEK_ROWS + 4)
+        self.assertEqual(today[0]["title"], "Cleaner")                       # all day first, then by time
         self.assertNotIn("line", [i["kind"] for i in today])
 
-    def test_five_week_bars_never_overlap_in_a_lane(self):
+    def test_the_month_starts_monday_lists_everything_and_skips_past_days(self):
         evs = [ev(f"Stay {n}", "Home", (TUE + dt.timedelta(days=n * 3)).isoformat(),
                   (TUE + dt.timedelta(days=n * 3 + 6)).isoformat(), True) for n in range(8)]
+        evs += [ev("Yesterday", "Home", "2026-12-07T09:00", "2026-12-07T10:00"),
+                ev("Swim", "Mia", "2026-12-10T16:00", "2026-12-10T17:00"),
+                ev("Squad", "Alex work", "2026-12-10T08:00", "2026-12-10T09:00")]
         items, _ = self.labelled(evs)
-        bars = fc.weeks_view(items, TUE)["bars"]
-        for lane in (0, 1, 2):
-            spans = sorted((s for ln, s in bars if ln == lane), key=lambda s: s["first"])
-            for a, b in zip(spans, spans[1:]):
-                self.assertLess(a["last"], b["first"])
+        v = fc.month_view(items, TUE)
+        self.assertEqual(v["start"], dt.date(2026, 12, 7))
+        first = v["rows"][0]["days"]
+        self.assertEqual(first[0]["items"], [])                              # Monday is past
+        self.assertEqual([i["title"] for i in first[3]["items"]], ["Alex at work", "Swim"])
+        placed = [s["title"] for r in v["rows"] for _, s in r["bars"]]
+        self.assertEqual(sorted(set(placed)), sorted(f"Stay {n}" for n in range(8)))
+        for r in v["rows"]:                                                  # no overlaps in a lane
+            for lane in {ln for ln, _ in r["bars"]}:
+                spans = sorted((s for ln, s in r["bars"] if ln == lane), key=lambda s: s["first"])
+                for a, b in zip(spans, spans[1:]):
+                    self.assertLess(a["last"], b["first"])
 
     def test_the_morning_has_a_column_per_person_and_tomorrow_in_time_order(self):
         items, cfg = self.labelled([ev("Piano", "Mia", "2026-12-08T16:00", "2026-12-08T17:00"),

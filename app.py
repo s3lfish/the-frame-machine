@@ -807,7 +807,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   <label class="f" style="margin-top:16px">Through the day</label>
   <div class="row">
    <div><label class="sub">Today in detail from</label><input type="time" id="cal_t_morning"></div>
-   <div><label class="sub">Week and five weeks from</label><input type="time" id="cal_t_day"></div>
+   <div><label class="sub">Week and month from</label><input type="time" id="cal_t_day"></div>
    <div><label class="sub">Art only from</label><input type="time" id="cal_t_art"></div>
   </div>
   <label class="chk" style="margin-top:12px"><input type="checkbox" id="calendar_weekend_morning"><span>Today in detail on weekends too</span></label>
