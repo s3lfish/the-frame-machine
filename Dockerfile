@@ -12,7 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY frame_push.py app.py ./
+COPY frame_push.py app.py family_calendar.py ./
+COPY fonts ./fonts
 
 EXPOSE 8080
 # The control panel, with cron running beside it so a saved schedule actually fires.

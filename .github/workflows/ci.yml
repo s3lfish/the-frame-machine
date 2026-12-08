@@ -35,10 +35,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-liberation
 
       - name: Tests
-        run: python -m unittest -v test_frame
+        run: python -m unittest -v test_frame test_family_calendar
 
       - name: Byte-compile everything
-        run: python -m compileall -q app.py frame_push.py test_frame.py
+        run: python -m compileall -q app.py frame_push.py family_calendar.py test_frame.py test_family_calendar.py
 
   shell:
     runs-on: ubuntu-latest

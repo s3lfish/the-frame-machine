@@ -38,6 +38,15 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   are. (2026-11-09)
 
 ### Added
+- **Family calendar** (`family_calendar.py`, panel card, `--calendar-check/-preview/-refresh/-list`).
+  Today in detail in the morning, then the week and the next five weeks alternating across
+  the pieces the TV's slideshow cycles, then art only. Events come from the Mac's Calendar
+  app (EventKit) or a JSON file; plain rules decide what shows (per-calendar off / full /
+  one line a day, keep-off words, duplicates merged, names in titles pick colours); Claude
+  optionally shortens titles into labels, cached per title. With the calendar on, every
+  kept piece is redrawn and re-sent when the wall should change, so the slideshow never
+  shows an out-of-date calendar. Fonts (Cormorant Garamond, Inter; OFL) are bundled in
+  `fonts/`. (2026-12-08)
 - **Apple TV aerials** source (`--source aerial`): a still from one of Apple's aerial
   screen-saver films (Greenland, the Golden Gate in fog, the ISS over Korea at night…), the
   same films the Aerial Views app plays on an Android TV. Art Mode only shows stills, so ffmpeg

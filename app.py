@@ -23,6 +23,10 @@ PYTHON = sys.executable
 PREVIEW_PATH = os.path.join(tempfile.gettempdir(), "frame_preview.jpg")
 LABEL = "com.frameart.daily"
 PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
+CAL_LABEL = "com.frameart.calendar"          # redraws the family calendar every 15 minutes
+CAL_PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{CAL_LABEL}.plist")
+CAL_EVERY_MIN = 15
+CAL_PREVIEW = os.path.join(tempfile.gettempdir(), "frame_calendar.jpg")
 # macOS keeps user logs in ~/Library/Logs; that path doesn't exist anywhere else, and both
 # the cron line and the launchd job REDIRECT into it — a redirect into a missing directory
 # fails before the job runs at all, so on Linux nothing was ever scheduled successfully.
@@ -217,6 +221,47 @@ def _log_dir_ready():
     except Exception:
         return False
 
+def write_calendar_schedule(cfg):
+    """The family calendar's own job: every 15 minutes, redraw it if what it should show has
+    changed. Installed while the calendar is on, removed when it's off. Returns a note."""
+    on = bool(cfg.get("calendar_enabled"))
+    sysname = platform.system()
+    if sysname == "Darwin":
+        if not on and not os.path.exists(CAL_PLIST):
+            return ""                            # never installed: nothing to stop
+        uid = os.getuid()
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{CAL_LABEL}"], capture_output=True)
+        if not on:
+            os.remove(CAL_PLIST)
+            return ""
+        import plistlib                          # escapes paths with "&" or "<" properly
+        os.makedirs(os.path.dirname(CAL_PLIST), exist_ok=True)
+        with open(CAL_PLIST, "wb") as f:
+            plistlib.dump({"Label": CAL_LABEL,
+                           "ProgramArguments": [PYTHON, SCRIPT, "--calendar-refresh"],
+                           "StartInterval": CAL_EVERY_MIN * 60, "StandardOutPath": LOG,
+                           "StandardErrorPath": LOG, "RunAtLoad": True}, f)
+        r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", CAL_PLIST], capture_output=True, text=True)
+        return " The calendar is checked every 15 minutes." if r.returncode == 0 \
+            else f" (The calendar job didn't start: {r.stderr.strip()[:120]})"
+    if sysname == "Linux":
+        tag = "# calendar-of-frameart"          # must not contain the daily job's "# frameart"
+        try:
+            existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout.splitlines()
+        except Exception:
+            return ""
+        if not on and not any(tag in l for l in existing):
+            return ""                            # never installed: leave the crontab alone
+        kept = [l for l in existing if tag not in l and l.strip()]
+        if on:
+            kept.append(f"*/{CAL_EVERY_MIN} * * * * {PYTHON} {SCRIPT} --calendar-refresh >> {LOG} 2>&1  {tag}")
+        try:
+            subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n", text=True, capture_output=True)
+        except FileNotFoundError:
+            return ""
+        return " The calendar is checked every 15 minutes." if on else ""
+    return ""
+
 def write_schedule(cfg):
     """Regenerate + reload the recurring job for any interval (launchd on macOS, cron on Linux)."""
     interval, n, unit = schedule_of(cfg)
@@ -317,7 +362,38 @@ def save():
     if not updates.get("password"):        # blank field = leave the password unchanged
         updates.pop("password", None)
     cfg = save_config(updates)
-    return jsonify(ok=True, message=write_schedule(cfg))
+    return jsonify(ok=True, message=write_schedule(cfg) + write_calendar_schedule(cfg))
+
+@app.route("/calendars")
+def calendars():
+    """The calendars the Mac can see, for the panel's list."""
+    r, err = run_push(["--calendar-list"], 60, "Reading the calendars")
+    if err:
+        return jsonify(ok=False, calendars=[], message=err)
+    try:
+        return jsonify(json.loads((r.stdout or "").strip().splitlines()[-1]))
+    except Exception:
+        return jsonify(ok=False, calendars=[], message=(r.stderr or r.stdout or "failed").strip()[-300:])
+
+@app.route("/calendar-preview", methods=["POST"])
+def calendar_preview():
+    d = request.get_json(force=True, silent=True)
+    cal = {k: v for k, v in d.items() if str(k).startswith("calendar_")} if isinstance(d, dict) else {}
+    r, err = run_push(["--calendar-preview", CAL_PREVIEW, "--calendar-config", json.dumps(cal)], 180,
+                      "The calendar preview")
+    if err:
+        return jsonify(ok=False, message=err)
+    if r.returncode == 0 and os.path.exists(CAL_PREVIEW):
+        t = int(time.time())
+        return jsonify(ok=True, message="Calendar preview: the two pictures that alternate.",
+                       images=[f"/calendar-preview.jpg?n=1&t={t}", f"/calendar-preview.jpg?n=2&t={t}"])
+    return jsonify(ok=False, message=(r.stderr or r.stdout or "preview failed").strip()[-300:])
+
+@app.route("/calendar-preview.jpg")
+def calendar_preview_jpg():
+    root, ext = os.path.splitext(CAL_PREVIEW)
+    path = CAL_PREVIEW if request.args.get("n") != "2" else f"{root}-2{ext}"
+    return send_file(path, mimetype="image/jpeg") if os.path.exists(path) else ("", 404)
 
 @app.route("/preview", methods=["POST"])
 def preview():
@@ -553,6 +629,11 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  @keyframes spin{to{transform:rotate(360deg)}}
  button:disabled{opacity:.7;cursor:progress}
  img#pv{width:100%;border-radius:12px;margin-top:12px;display:none;border:1px solid var(--line)}
+ img.calpv{width:100%;border-radius:12px;margin-top:12px;display:none;border:1px solid var(--line)}
+ input.txt{width:100%;background:#303033;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:15px}
+ .calrow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+   padding:8px 0;border-bottom:1px solid var(--line)} .calrow .vname{font-size:14px}
+ .calrow select{width:auto;padding:7px 8px;font-size:13px}
  details summary{cursor:pointer;color:var(--sub)} details input{margin-top:8px}
  .nowrow{display:flex;gap:16px;align-items:flex-start}
  #cur{width:190px;border-radius:8px;border:1px solid var(--line);display:none}
@@ -713,6 +794,31 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  </div>
 </div>
 
+<div class="card" id="calcard">
+ <label class="chk"><input type="checkbox" id="calendar_enabled">
+   <span><b>Family calendar</b> <span class="sub">— the family's week drawn over the art, read from the Calendar app on this Mac</span></span></label>
+ <div id="calopts" style="display:none">
+  <label class="f" style="margin-top:16px">Household <span class="sub">— a name in an event's title gives it that person's colour; other names for someone go in brackets</span></label>
+  <input type="text" id="cal_people" class="txt" placeholder="e.g. Sam, Alex (Al), Riley, Mia">
+  <label class="f" style="margin-top:16px">Calendars <span class="sub">— off, every event, or one line a day (“Alex at work 08:00 to 14:30”)</span></label>
+  <div id="callist" class="sub">Loading…</div>
+  <label class="f" style="margin-top:16px">Keep off the wall <span class="sub">— events whose titles contain any of these, comma-separated</span></label>
+  <input type="text" id="cal_keep_off" class="txt" placeholder="surprise, secret">
+  <label class="f" style="margin-top:16px">Through the day</label>
+  <div class="row">
+   <div><label class="sub">Today in detail from</label><input type="time" id="cal_t_morning"></div>
+   <div><label class="sub">Week and five weeks from</label><input type="time" id="cal_t_day"></div>
+   <div><label class="sub">Art only from</label><input type="time" id="cal_t_art"></div>
+  </div>
+  <label class="chk" style="margin-top:12px"><input type="checkbox" id="calendar_weekend_morning"><span>Today in detail on weekends too</span></label>
+  <label class="chk" style="margin-top:8px"><input type="checkbox" id="calendar_weather"><span>Weather on the morning layout</span></label>
+  <label class="chk" style="margin-top:8px"><input type="checkbox" id="cal_claude"><span>Short labels by Claude
+    <span class="sub">— sends event titles and calendar names (nothing else) to Anthropic, once per new title; uses the same key as the made-up captions</span></span></label>
+  <div class="actions" style="margin-top:14px"><button id="calprev" style="background:#303033;color:var(--ink)">Preview the calendar</button></div>
+  <img id="calpv1" class="calpv" alt="Calendar preview, first picture"><img id="calpv2" class="calpv" alt="Calendar preview, second picture">
+ </div>
+</div>
+
 <div class="actions">
  <button id="save">Save settings</button>
  <button id="prev">Preview</button>
@@ -870,7 +976,59 @@ function collect(){return {description:document.querySelector('#description butt
   every:Math.max(1,parseInt(el.every.value)||1), every_unit:el.every_unit.value, time:el.time.value, mat:el.mat.value,
   fill:el.fill.value!=='off', fill_mat:el.fill.value==='smart',
   fill_tolerance:el.fill.value==='off'?(cfg.fill_tolerance!=null?cfg.fill_tolerance:0.2):el.fill.value==='smart'?0.2:parseFloat(el.fill.value),
-  mac:el.mac.value.trim(), replace:true};}
+  mac:el.mac.value.trim(), replace:true, ...calCollect()};}
+// ---------- family calendar ----------
+const PALETTE=['#6FA8E8','#F0A04B','#5CC08A','#B994E3','#E57F86','#7FD1C7'];
+const calSettings=Object.assign({}, cfg.calendar_settings||{});
+function calPeopleText(){return (cfg.calendar_people||[]).map(p=>p.name+((p.aliases||[]).length?' ('+p.aliases.join(', ')+')':'')).join(', ');}
+function calPeople(){const old=Object.fromEntries((cfg.calendar_people||[]).map(p=>[p.name,p.colour]));
+  return $('cal_people').value.split(/,(?![^()]*\\))/).map(x=>x.trim()).filter(Boolean).map((x,i)=>{
+    const m=x.match(/^([^()]+?)\\s*(?:\\(([^)]*)\\))?$/)||[null,x,''];
+    const name=m[1].trim(), aliases=(m[2]||'').split(',').map(a=>a.trim()).filter(Boolean);
+    return {key:name,name,aliases,colour:old[name]||PALETTE[i%PALETTE.length]};});}
+function calSchedule(){return [{at:$('cal_t_morning').value||'06:30',layout:'morning'},
+  {at:$('cal_t_day').value||'08:30',layout:'day'},{at:$('cal_t_art').value||'21:00',layout:'art'}];}
+function calCollect(){
+  document.querySelectorAll('.calrow').forEach(r=>{const n=r.dataset.cal;
+    calSettings[n]={show:r.querySelector('.calshow').value, person:r.querySelector('.calwho').value||undefined};});
+  return {calendar_enabled:$('calendar_enabled').checked, calendar_people:calPeople(),
+    calendar_settings:calSettings,
+    calendar_keep_off:$('cal_keep_off').value.split(',').map(x=>x.trim()).filter(Boolean),
+    calendar_schedule:calSchedule(), calendar_weekend_morning:$('calendar_weekend_morning').checked,
+    calendar_weather:$('calendar_weather').checked, calendar_labels:$('cal_claude').checked?'claude':'off'};}
+function calRows(names){const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const people=calPeople();
+  $('callist').innerHTML=names.length?names.map(n=>{const s=calSettings[n]||{};
+    const show=s.show||'all', who=s.person||'';
+    return '<div class="calrow" data-cal="'+esc(n)+'"><span class="vname">'+esc(n)+'</span><span style="display:flex;gap:6px">'
+      +'<select class="calshow" aria-label="How to show '+esc(n)+'">'
+      +[['all','Every event'],['line','One line a day'],['off','Off']].map(([v,t])=>'<option value="'+v+'"'+(v===show?' selected':'')+'>'+t+'</option>').join('')
+      +'</select><select class="calwho" aria-label="Whose calendar is '+esc(n)+'"><option value="">Anyone</option>'
+      +people.map(p=>'<option value="'+esc(p.key)+'"'+(p.key===who?' selected':'')+'>'+esc(p.name)+'</option>').join('')
+      +'</select></span></div>';}).join(''):'No calendars found. On a Mac, run <code>python3 frame_push.py --calendar-check</code> once in Terminal to allow calendar access.';}
+let calNames=[];
+async function loadCalendars(){try{const j=await (await fetch('/calendars')).json();
+  calNames=j.calendars||[]; calRows(calNames);
+  if(!j.ok&&j.message) $('callist').innerHTML+='<br>'+j.message.replace(/</g,'&lt;');}
+  catch(e){$('callist').textContent='Couldn\\'t read the calendars: '+e;}}
+function syncCal(){$('calopts').style.display=$('calendar_enabled').checked?'block':'none';
+  if($('calendar_enabled').checked&&!calNames.length) loadCalendars();}
+$('calendar_enabled').checked=!!cfg.calendar_enabled; $('calendar_enabled').onchange=syncCal;
+$('cal_people').value=calPeopleText();
+$('cal_people').onchange=()=>{calCollect(); calRows(calNames);};
+$('cal_keep_off').value=(cfg.calendar_keep_off||[]).join(', ');
+(()=>{const sch=Object.fromEntries((cfg.calendar_schedule||[]).map(x=>[x.layout,x.at]));
+  $('cal_t_morning').value=sch.morning||'06:30'; $('cal_t_day').value=sch.day||'08:30'; $('cal_t_art').value=sch.art||'21:00';})();
+$('calendar_weekend_morning').checked=!!cfg.calendar_weekend_morning;
+$('calendar_weather').checked=cfg.calendar_weather!==false;
+$('cal_claude').checked=(cfg.calendar_labels||'claude')==='claude';
+syncCal();
+$('calprev').onclick=async()=>{const b=$('calprev'),o=b.innerHTML; b.disabled=true;
+  b.innerHTML='<span class="spin"></span>Drawing…'; el.status.textContent='Drawing the calendar (can take ~20s the first time)…';
+  try{const j=await readJson(await fetch('/calendar-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(calCollect())}));
+    el.status.textContent=j.message||'';
+    (j.images||[]).forEach((src,i)=>{const im=$('calpv'+(i+1)); im.src=src; im.style.display='block';});}
+  catch(e){el.status.textContent='Error: '+e;} b.disabled=false; b.innerHTML=o;};
 async function readJson(r){try{return await r.json();}
   catch(e){return {ok:false,message:'The panel returned an error ('+r.status+') — check its log.'};}}
 async function post(url,btn,label,working){el.status.textContent=label+'…';

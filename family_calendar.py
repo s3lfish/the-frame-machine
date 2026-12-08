@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""The family calendar on the Frame: read the calendars, decide what belongs on the wall,
+and draw it over the art.
+
+Three steps, kept apart on purpose:
+
+1. Read. On macOS the events come straight from the Calendar app's store (EventKit), so
+   no password or account is involved. Anywhere else (and in the tests) they come from a
+   JSON file in the same shape.
+2. Decide. Plain rules choose what appears: calendars switched off, calendars shrunk to one
+   line a day ("Alex at work 08:00 to 14:30"), words that keep an event off the wall,
+   duplicates across calendars, and stretches of days that become bars. Rules, not a model,
+   so nothing private turns up because a model made a judgement call.
+3. Word. Claude only rewrites the surviving titles into short labels and says how much
+   each one matters to a family glancing at the wall. Labels are cached by title, so a
+   recurring event costs one call ever, and the raw title is used if the API is down.
+
+Then the pictures: a morning layout (today in detail), and two daytime layouts that
+alternate across the pieces the TV's slideshow rotates (the week at a glance, and the next
+five weeks as one timeline). Everything is drawn at the Frame's 3840x2160.
+"""
+
+import datetime as dt
+import hashlib
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FONT_DIR = os.path.join(HERE, "fonts")
+W, H = 3840, 2160
+S = 3                                     # the designs were drawn at 1280x720; 4K is 3x
+
+LABEL_MODEL = "claude-opus-5-5"
+LABEL_CACHE_NAME = "calendar_labels.json"
+
+# The colours a person gets, in order, when the config doesn't name one. Light enough to
+# read dark text on, and different in lightness as well as hue.
+PALETTE = ["#6FA8E8", "#F0A04B", "#5CC08A", "#B994E3", "#E57F86", "#7FD1C7"]
+HOME_COLOUR = "#D9CFC0"                   # shared, unassigned events
+HOME_KEY = "home"
+
+CAL_DEFAULTS = {
+    "calendar_enabled": False,
+    "calendar_source": "eventkit",        # or a path to a JSON file of events
+    "calendar_people": [],                # [{"key","name","aliases":[],"colour"}]
+    "calendar_settings": {},              # calendar title -> {"show": all|line|off, "person", "line_label"}
+    "calendar_keep_off": ["surprise", "secret"],
+    "calendar_line_exceptions": ["day off", "leave"],
+    "calendar_line_until": "17:00",       # a shrunk calendar's events from this time on show as themselves
+    "calendar_schedule": [{"at": "06:30", "layout": "morning"},
+                          {"at": "08:30", "layout": "day"},
+                          {"at": "21:00", "layout": "art"}],
+    "calendar_weekend_morning": False,    # weekends skip straight to the day layout
+    "calendar_labels": "claude",          # or "off": tidy the raw titles instead
+    "calendar_model": LABEL_MODEL,
+    "calendar_weather": True,
+}
+
+LAYOUTS = ("morning", "day", "art")
+
+
+# ----------------------------------------------------------------------------- reading
+
+def _parse_when(s):
+    """'2026-12-08' -> date; '2026-12-08T13:00[:00][+10:30]' -> naive local datetime."""
+    s = str(s)
+    if len(s) == 10:
+        return dt.date.fromisoformat(s)
+    d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
+
+
+def normalise(raw):
+    """One event in the shape everything else uses. All-day ranges are inclusive of
+    their last day (the Calendar app's own convention); timed events keep their clock
+    times. Returns None for an event that can't be read."""
+    try:
+        title = " ".join(str(raw.get("title") or "").split())
+        if not title:
+            return None
+        start, end = _parse_when(raw["start"]), _parse_when(raw.get("end") or raw["start"])
+        all_day = bool(raw.get("all_day"))
+        if all_day:
+            first = start if isinstance(start, dt.date) and not isinstance(start, dt.datetime) else start.date()
+            last = end if isinstance(end, dt.date) and not isinstance(end, dt.datetime) else end.date()
+            last = max(first, last)
+            return {"title": title, "cal": str(raw.get("calendar") or ""), "all_day": True,
+                    "first": first, "last": last, "start": None, "end": None}
+        if not isinstance(start, dt.datetime):
+            start = dt.datetime.combine(start, dt.time())
+        if not isinstance(end, dt.datetime):
+            end = dt.datetime.combine(end, dt.time())
+        end = max(start, end)
+        last = (end - dt.timedelta(seconds=1)).date() if end > start else start.date()
+        return {"title": title, "cal": str(raw.get("calendar") or ""), "all_day": False,
+                "first": start.date(), "last": max(start.date(), last), "start": start, "end": end}
+    except Exception:
+        return None
+
+
+def read_file(path, first, last):
+    """Events from a JSON list (tests, Linux, Docker)."""
+    with open(path) as f:
+        data = json.load(f)
+    out = [e for e in (normalise(r) for r in data) if e]
+    return [e for e in out if e["last"] >= first and e["first"] <= last]
+
+
+def read_eventkit(first, last, timeout=20, calendars=None):
+    """Events from the Calendar app's store on this Mac. Needs pyobjc's EventKit and, once,
+    the macOS calendar permission: run `python3 frame_push.py --calendar-check` by hand in
+    Terminal and allow it, because a background job can't answer the prompt."""
+    import EventKit                       # pyobjc-framework-EventKit, macOS only
+    from Foundation import NSDate, NSRunLoop
+
+    store = EventKit.EKEventStore.alloc().init()
+    status = EventKit.EKEventStore.authorizationStatusForEntityType_(EventKit.EKEntityTypeEvent)
+    # 3 = full access (called "authorized" before macOS 14). 4 is write-only, which can't read.
+    granted = {"done": False, "ok": status == 3}
+    if not granted["ok"]:
+        def done(ok, err):
+            granted["ok"], granted["done"] = bool(ok), True
+        if hasattr(store, "requestFullAccessToEventsWithCompletion_"):       # macOS 14+
+            store.requestFullAccessToEventsWithCompletion_(done)
+        else:
+            store.requestAccessToEntityType_completion_(EventKit.EKEntityTypeEvent, done)
+        waited = 0.0
+        while not granted["done"] and waited < timeout:
+            NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.2))
+            waited += 0.2
+    if not granted["ok"]:
+        now = EventKit.EKEventStore.authorizationStatusForEntityType_(EventKit.EKEntityTypeEvent)
+        why = {1: "restricted on this Mac", 2: "turned off for Frame Calendar",
+               4: "add-only, which can't read"}.get(now, "not answered")
+        raise PermissionError(f"No calendar access ({why}). Run `python3 frame_push.py --calendar-check` "
+                              "on this Mac and click Allow, or turn on Frame Calendar in System "
+                              "Settings > Privacy & Security > Calendars (Full Access).")
+    if status != 3:                       # a store made before access was given sees only part
+        store = EventKit.EKEventStore.alloc().init()        # of the accounts: start a fresh one
+        NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(3))
+    store.refreshSourcesIfNecessary()
+    if calendars is not None:                 # the caller wants every calendar's name as well
+        calendars.extend(sorted({c.title() for c in store.calendarsForEntityType_(EventKit.EKEntityTypeEvent) or []}))
+    s = dt.datetime.combine(first, dt.time())
+    e = dt.datetime.combine(last + dt.timedelta(days=1), dt.time())
+    ns = lambda d: NSDate.dateWithTimeIntervalSince1970_(d.timestamp())
+    pred = store.predicateForEventsWithStartDate_endDate_calendars_(ns(s), ns(e), None)
+    out = []
+    for ev in store.eventsMatchingPredicate_(pred) or []:
+        all_day = bool(ev.isAllDay())
+        sd = dt.datetime.fromtimestamp(ev.startDate().timeIntervalSince1970())
+        ed = dt.datetime.fromtimestamp(ev.endDate().timeIntervalSince1970())
+        if all_day:                       # EventKit ends an all-day event at the next midnight
+            raw = {"start": sd.date().isoformat(),
+                   "end": (ed - dt.timedelta(seconds=1)).date().isoformat()}
+        else:
+            raw = {"start": sd.isoformat(), "end": ed.isoformat()}
+        raw.update(title=ev.title() or "", calendar=ev.calendar().title() if ev.calendar() else "",
+                   all_day=all_day)
+        n = normalise(raw)
+        if n:
+            out.append(n)
+    return out
+
+
+# The calendar reader app. macOS only asks for calendar access on behalf of an app that says
+# why it wants it (NSCalendarsFullAccessUsageDescription); Terminal and python.org's Python say
+# nothing, so their request is silently never answered. This tiny AppleScript applet says why,
+# runs this file with --export as its child (so macOS asks about the applet, once), and the same
+# grant then serves the panel and the 15-minute background job, which go through it too.
+HELPER_NAME = "FrameCalendar.app"
+HELPER_ID = "com.frameart.calendar-reader"
+HELPER_WHY = "The Frame Machine reads your calendars to draw the family calendar on your TV."
+EXPORT_NAME = "calendar_events.json"
+EXPORT_BACK, EXPORT_AHEAD = 1, 40          # days either side of today the reader exports
+
+
+def helper_path(cfg_dir):
+    return os.path.join(cfg_dir, HELPER_NAME)
+
+
+def _as_str(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def install_helper(cfg_dir, python=None, script=None):
+    """Build (or rebuild) the reader applet in cfg_dir. macOS only. Returns its path."""
+    import shlex
+    import shutil
+    python = python or sys.executable
+    script = script or os.path.abspath(__file__)
+    app = helper_path(cfg_dir)
+    cmd = " ".join(shlex.quote(x) for x in (python, script, "--export", cfg_dir))
+    stamp = os.path.join(app, "Contents", "Resources", "frame-command.txt")
+    try:            # Rebuilding changes the app's signature, which makes macOS forget the access
+        with open(stamp) as f:    # it was given, so keep it unless the code moved or its Python is gone.
+            lines = f.read().splitlines()
+        if len(lines) == 1:                   # the first builds stored the whole command line
+            lines = shlex.split(lines[0])
+        old_py, old_script = (lines + ["", ""])[:2]
+        if old_script == script and os.path.exists(old_py):
+            return app
+    except OSError:
+        pass
+    source = f"try\n  do shell script {_as_str(cmd)}\nend try\n"
+    shutil.rmtree(app, ignore_errors=True)
+    subprocess.run(["osacompile", "-o", app, "-e", source], check=True, capture_output=True, timeout=60)
+    plist = os.path.join(app, "Contents", "Info.plist")
+    with open(plist, "rb") as f:
+        info = plistlib.load(f)
+    info.update({"CFBundleIdentifier": HELPER_ID, "CFBundleName": "Frame Calendar",
+                 "CFBundleDisplayName": "Frame Calendar", "LSUIElement": True,
+                 "NSCalendarsFullAccessUsageDescription": HELPER_WHY,
+                 "NSCalendarsUsageDescription": HELPER_WHY})
+    with open(plist, "wb") as f:
+        plistlib.dump(info, f)
+    with open(stamp, "w") as f:
+        f.write(f"{python}\n{script}\n")
+    # Editing Info.plist breaks osacompile's signature; an ad-hoc one gives macOS a stable identity.
+    signed = subprocess.run(["codesign", "--force", "--deep", "-s", "-", app], capture_output=True, timeout=60)
+    if signed.returncode:
+        os.remove(stamp)                      # so the next check builds it again
+        raise RuntimeError("Couldn't sign the calendar reader: " + signed.stderr.decode(errors="replace")[:200])
+    return app
+
+
+def run_helper(cfg_dir, timeout=180):
+    """Run the reader applet and return its export: {"events": [...], "calendars": [...]}.
+    One reader at a time (the panel and the background job can ask together)."""
+    import fcntl
+    out = os.path.join(cfg_dir, EXPORT_NAME)
+    with open(os.path.join(cfg_dir, "calendar_reader.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            os.remove(out)
+        except FileNotFoundError:
+            pass
+        try:
+            subprocess.run(["open", "-W", "-g", "-n", "-a", helper_path(cfg_dir)],
+                           capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:     # stop the applet's reader so it can't write late
+            subprocess.run(["pkill", "-f", f"family_calendar.py --export {cfg_dir}"], capture_output=True)
+        try:
+            with open(out) as f:
+                data = json.load(f)
+        except Exception:
+            data = None
+    if data is None:
+        raise PermissionError("The calendar reader didn't answer. Run `python3 frame_push.py "
+                              "--calendar-check` on this Mac and click Allow when macOS asks.")
+    if data.get("error"):
+        raise PermissionError(data["error"])
+    return data
+
+
+def export(cfg_dir):
+    """--export (run by the reader applet): write the events around today and the calendar
+    names as JSON. The first run waits up to two minutes for someone to answer macOS."""
+    today = dt.date.today()
+    try:
+        names = []
+        events = read_eventkit(today - dt.timedelta(days=EXPORT_BACK),
+                               today + dt.timedelta(days=EXPORT_AHEAD), timeout=120, calendars=names)
+        raw = []
+        for e in events:
+            if e["all_day"]:
+                raw.append({"title": e["title"], "calendar": e["cal"], "all_day": True,
+                            "start": e["first"].isoformat(), "end": e["last"].isoformat()})
+            else:
+                raw.append({"title": e["title"], "calendar": e["cal"], "all_day": False,
+                            "start": e["start"].isoformat(), "end": e["end"].isoformat()})
+        data = {"events": raw, "calendars": names}
+    except Exception as e:
+        data = {"error": f"{type(e).__name__}: {e}"[:300]}
+    tmp = os.path.join(cfg_dir, EXPORT_NAME + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, os.path.join(cfg_dir, EXPORT_NAME))
+
+
+def _use_helper(cfg_dir):
+    return sys.platform == "darwin" and cfg_dir and os.path.isdir(helper_path(cfg_dir))
+
+
+def calendar_names_eventkit():
+    """Every calendar this Mac can see, for the panel's list."""
+    import EventKit
+    if EventKit.EKEventStore.authorizationStatusForEntityType_(EventKit.EKEntityTypeEvent) != 3:
+        raise PermissionError("No calendar access yet. Run `python3 frame_push.py --calendar-check` "
+                              "in Terminal on this Mac and allow it.")
+    store = EventKit.EKEventStore.alloc().init()
+    return sorted({c.title() for c in store.calendarsForEntityType_(EventKit.EKEntityTypeEvent) or []})
+
+
+def read_events(cfg, first, last, cfg_dir=None):
+    src = cfg.get("calendar_source") or "eventkit"
+    if src == "eventkit":
+        if _use_helper(cfg_dir):
+            data = run_helper(cfg_dir)
+            out = [e for e in (normalise(r) for r in data.get("events", [])) if e]
+            return [e for e in out if e["last"] >= first and e["first"] <= last]
+        return read_eventkit(first, last)
+    return read_file(os.path.expanduser(src), first, last)
+
+
+def calendar_names(cfg, cfg_dir=None):
+    """Every calendar the events come from, for the panel's list."""
+    src = cfg.get("calendar_source") or "eventkit"
+    today = dt.date.today()
+    if src == "eventkit":
+        if _use_helper(cfg_dir):
+            return sorted(run_helper(cfg_dir).get("calendars", []))
+        return calendar_names_eventkit()
+    return sorted({e["cal"] for e in read_file(os.path.expanduser(src), today, today + dt.timedelta(days=60))})
+
+
+# ----------------------------------------------------------------------------- deciding
+
+def people(cfg):
+    """The configured people, each with a key, name, aliases and colour."""
+    out = []
+    for i, p in enumerate(cfg.get("calendar_people") or []):
+        if not isinstance(p, dict) or not p.get("name"):
+            continue
+        out.append({"key": str(p.get("key") or p["name"]), "name": p["name"],
+                    "aliases": [a for a in (p.get("aliases") or []) if a],
+                    "colour": p.get("colour") or PALETTE[i % len(PALETTE)]})
+    return out
+
+
+def colour_for(who, folks):
+    for p in folks:
+        if p["key"] == who:
+            return p["colour"]
+    return HOME_COLOUR
+
+
+def person_in(title, folks):
+    """The first configured person named anywhere in a title, as a whole word."""
+    for p in folks:
+        for n in [p["name"]] + p["aliases"]:
+            if re.search(rf"(?<![\w']){re.escape(n)}(?:'s|’s)?(?![\w])", title, re.I):
+                return p["key"]
+    return None
+
+
+def _norm_title(t):
+    """Titles compared across calendars: case, curly quotes, punctuation and bracketed region
+    notes ("New Year's Eve (NT, SA)") ignored. Letters in any script are kept."""
+    t = re.sub(r"\([^)]*\)", "", t.lower()).replace("’", "'")
+    t = re.sub(r"[^\w']+", " ", t).strip()
+    return t
+
+
+def _setting(cfg, cal):
+    s = (cfg.get("calendar_settings") or {}).get(cal) or {}
+    return s if isinstance(s, dict) else {}
+
+
+def _hm(d):
+    return d.strftime("%H:%M")
+
+
+def build_items(events, cfg):
+    """Apply the rules. Returns wall items: dicts with first, last, title, who, cal, kind
+    ('span' across days, 'allday' on one day, 'timed', or 'line' for a shrunk calendar)
+    and, for timed and line items, a `time` string and `sort` key."""
+    folks = people(cfg)
+    keep_off = [w.lower() for w in (cfg.get("calendar_keep_off") or []) if str(w).strip()]
+    exceptions = [w.lower() for w in (cfg.get("calendar_line_exceptions") or []) if str(w).strip()]
+    try:
+        hh, mm = (int(x) for x in str(cfg.get("calendar_line_until") or "17:00").split(":"))
+        until = dt.time(hh, mm)
+    except Exception:
+        until = dt.time(17, 0)
+    items, lines = [], {}
+    for e in events:
+        st = _setting(cfg, e["cal"])
+        show = st.get("show", "all")
+        if show == "off":
+            continue
+        low = e["title"].lower()
+        if any(w in low for w in keep_off):
+            continue
+        who = st.get("person") or person_in(e["title"], folks) or HOME_KEY
+        long_timed = (not e["all_day"]) and (e["end"] - e["start"]) >= dt.timedelta(hours=20)
+        span = (e["last"] > e["first"]) and (e["all_day"] or long_timed)
+        base = {"title": e["title"], "cal": e["cal"], "who": who, "first": e["first"], "last": e["last"]}
+        if span:
+            items.append({**base, "kind": "span"})
+        elif e["all_day"]:
+            items.append({**base, "kind": "allday"})
+        elif show == "line" and not any(w in low for w in exceptions) and e["start"].time() < until:
+            k = (e["cal"], e["first"])
+            cur = lines.get(k)
+            lines[k] = {"who": who, "cal": e["cal"], "first": e["first"],
+                        "start": min(cur["start"], e["start"]) if cur else e["start"],
+                        "end": max(cur["end"], e["end"]) if cur else e["end"],
+                        "label": st.get("line_label")}
+        else:
+            items.append({**base, "kind": "timed", "time": _hm(e["start"]),
+                          "end_time": _hm(e["end"]), "sort": e["start"].time()})
+    # A day marked off or on leave replaces that calendar's work line for the day.
+    off_days = {(i["cal"], d) for i in items for d in _days(i["first"], i["last"])
+                if any(w in i["title"].lower() for w in exceptions)}
+    for (cal, day), ln in sorted(lines.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if (cal, day) in off_days:
+            continue
+        name = next((p["name"] for p in folks if p["key"] == ln["who"]), "")
+        label = ln["label"] or (f"{name} at work" if name else "At work")
+        items.append({"title": label, "label": label, "cal": cal, "who": ln["who"], "first": day,
+                      "last": day, "kind": "line", "time": f"{_hm(ln['start'])} to {_hm(ln['end'])}",
+                      "sort": ln["start"].time(), "weight": 1})
+    # The same event on several calendars (three holiday calendars, two birthday ones).
+    # Only across calendars: two events on one calendar are two events, whatever their titles.
+    # A copy on two people's calendars ("School holidays" on Alex's and on the school's) is
+    # the household's, not either person's.
+    seen, out = {}, []
+    for i in items:
+        k = (_norm_title(i["title"]) or i["title"], i["first"], i["last"], i.get("time"))
+        if k in seen and seen[k]["cal"] != i["cal"]:
+            if seen[k]["who"] != i["who"]:
+                seen[k]["who"] = HOME_KEY
+            continue
+        seen.setdefault(k, i)
+        out.append(i)
+    return out
+
+
+def _days(first, last):
+    d = first
+    while d <= last:
+        yield d
+        d += dt.timedelta(days=1)
+
+
+# ----------------------------------------------------------------------------- wording
+
+def tidy(title):
+    """The no-model label: a shortened, capitalised title."""
+    full = " ".join(title.split())
+    head = re.split(r"\s+[-–—]\s+|\s*/{3,}\s*", full)[0].strip()
+    t = head if len(head) >= 12 else full        # "Mia - swimming lesson" keeps its tail
+    t = t[:1].upper() + t[1:]
+    return t if len(t) <= 28 else t[:27].rstrip() + "…"
+
+
+BIG_DAY = re.compile(r"birthday|bday|\b\d{2}(st|nd|rd|th)\b|christmas|new year|easter|holiday", re.I)
+
+
+def fallback_weight(item):
+    """Weights without the model: holidays and birthdays are big days, other all-day
+    events and stretches are notable, everything else is routine."""
+    if item["kind"] == "allday" and (BIG_DAY.search(item["title"]) or BIG_DAY.search(item["cal"])):
+        return 3
+    return 2 if item["kind"] in ("span", "allday") else 1
+
+
+LABEL_VERSION = 2            # bump when LABEL_PROMPT changes, so titles are labelled afresh
+
+
+def _cache_key(item, household=""):
+    """Labels depend on the prompt, the household's names and the title."""
+    return hashlib.sha1(f"{LABEL_VERSION}\n{household}\n{item['cal']}\n{item['title']}".encode()).hexdigest()[:16]
+
+
+def _household(cfg):
+    return ", ".join(p["name"] + "".join(f"/{a}" for a in p["aliases"]) for p in people(cfg))
+
+
+def _api_key(cfg_dir):
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    kf = os.path.join(cfg_dir, "anthropic_key.txt")
+    if not key and os.path.exists(kf):
+        with open(kf) as f:
+            key = f.read().strip()
+    return key
+
+
+LABEL_PROMPT = """You label events for a family calendar shown on a picture-frame TV in the \
+living room. People glance at it from the couch for a broad sense of the week, not detail.
+
+The household: {people}.
+
+For each event below, reply with a short label and a weight.
+- label: at most 24 characters, plain and warm, sentence case. Keep whose it is when the \
+title says ("Alex's club show"). Keep names of guests and places when they are the point \
+("Aunt Jo here", "Piano at the hall"). Drop admin words, room names, "TBC", \
+times and dates. Never change what a title means: "Mia with Grandma" says whom Mia is \
+with, so keep both names and don't call it "away" unless the title does. Call each person \
+by the first name given in the household list.
+- short: the same at most 12 characters, for narrow spaces ("Alex away", "Sam's 40th").
+- weight: 3 = a big day the whole family plans around (a family birthday, a public holiday, \
+guests staying, a trip or a parent away); 2 = a notable family event (a party, a visit, \
+an outing); 1 = routine (bins, a regular lesson, a weekly visit); 0 = not for the wall \
+(work admin, reminders to self).
+
+Reply with only a JSON array, one object per event, in this form:
+[{{"id": "...", "label": "...", "short": "...", "weight": 2}}]
+
+Events:
+{events}"""
+
+
+def label_items(items, cfg, cfg_dir, post=None):
+    """Give every item a `label` and a `weight`. Cached labels are reused; new titles go to
+    Claude in one call; anything the call doesn't cover falls back to tidy(). `post` is the
+    HTTP function (requests.post), injectable for tests."""
+    path = os.path.join(cfg_dir, LABEL_CACHE_NAME)
+    use_claude = cfg.get("calendar_labels", "claude") == "claude"
+    cache = {}
+    if use_claude:                               # labels off means Claude's labels too
+        try:
+            with open(path) as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+    todo = {}
+    household = _household(cfg)
+    for it in items:
+        if it["kind"] == "line":
+            continue
+        k = _cache_key(it, household)
+        if k not in cache:
+            todo[k] = it
+    if todo and use_claude:
+        got = _ask_claude(list(todo.items()), cfg, cfg_dir, post)
+        for k, v in got.items():
+            cache[k] = v
+        if got:
+            try:
+                os.makedirs(cfg_dir, exist_ok=True)
+                with open(path, "w") as f:
+                    json.dump(cache, f, indent=1)
+            except Exception as e:
+                print(f"  ! calendar labels not saved: {str(e)[:80]}", file=sys.stderr)
+    for it in items:
+        if it["kind"] == "line":
+            continue
+        c = cache.get(_cache_key(it, household)) or {}
+        it["label"] = c.get("label") or tidy(it["title"])
+        it["short"] = c.get("short") or it["label"]
+        it["weight"] = c.get("weight", fallback_weight(it))
+    return items
+
+
+# The model may think before it answers, and thinking counts against max_tokens: 60 events and
+# 4000 tokens ran out mid-list (2026-12-08). 25 events need about 1000 tokens of answer.
+LABEL_BATCH = 25
+LABEL_MAX_TOKENS = 16000
+
+
+def _ask_claude(pairs, cfg, cfg_dir, post=None):
+    key = _api_key(cfg_dir)
+    if not key:
+        return {}
+    if post is None:
+        import requests
+        post = requests.post
+    folks = people(cfg)
+    who = ", ".join(p["name"] + (f" (also {', '.join(p['aliases'])})" if p["aliases"] else "")
+                    for p in folks) or "not given"
+    lines = []
+    for k, it in pairs:                     # titles and calendar names only: nothing else leaves
+        span = "" if it["first"] == it["last"] else f", {(it['last'] - it['first']).days + 1} days"
+        lines.append(json.dumps({"id": k, "title": it["title"], "calendar": it["cal"],
+                                 "kind": it["kind"] + span}, ensure_ascii=False))
+    out = {}
+    for n in range(0, len(lines), LABEL_BATCH):     # keep each reply comfortably short
+        prompt = LABEL_PROMPT.format(people=who, events="\n".join(lines[n:n + LABEL_BATCH]))
+        try:
+            r = post("https://api.anthropic.com/v1/messages",
+                     headers={"x-api-key": key, "anthropic-version": "2023-06-01",
+                              "content-type": "application/json"},
+                     json={"model": cfg.get("calendar_model") or LABEL_MODEL, "max_tokens": LABEL_MAX_TOKENS,
+                           "messages": [{"role": "user", "content": prompt}]},
+                     timeout=240)
+            body = r.json()
+            if "content" not in body:
+                raise ValueError((body.get("error") or {}).get("message") or f"HTTP {r.status_code}")
+            # Take the text blocks only: a reply can also hold other kinds, such as thinking.
+            text = "".join(b.get("text", "") for b in body["content"] if b.get("type") == "text")
+            if "[" not in text or "]" not in text:
+                kinds = ",".join(str(b.get("type")) for b in body["content"])
+                raise ValueError(f"no list in the reply (stop: {body.get('stop_reason')}, "
+                                 f"blocks: {kinds or 'none'}, {len(text)} characters of text)")
+            arr = json.loads(text[text.index("["): text.rindex("]") + 1])
+            for o in arr:
+                k, label = str(o.get("id", "")), " ".join(str(o.get("label") or "").split())
+                if not k or not label:
+                    continue
+                try:
+                    weight = max(0, min(3, int(o.get("weight", 1))))
+                except (TypeError, ValueError):
+                    weight = 1
+                short = " ".join(str(o.get("short") or "").split())[:20]
+                out[k] = {"label": label[:40], "short": short or label[:20], "weight": weight}
+        except Exception as e:
+            print(f"  ! calendar labels: {str(e)[:100]}", file=sys.stderr)
+    return out
+
+
+# ----------------------------------------------------------------------------- choosing views
+
+def layout_at(cfg, now):
+    """Which layout the schedule gives for this moment."""
+    sched = []
+    for s in cfg.get("calendar_schedule") or CAL_DEFAULTS["calendar_schedule"]:
+        try:
+            h, m = (int(x) for x in str(s["at"]).split(":"))
+            if s.get("layout") in LAYOUTS:
+                sched.append((h * 60 + m, s["layout"]))
+        except Exception:
+            continue
+    if not sched:
+        return "art"
+    sched.sort()
+    mins = now.hour * 60 + now.minute
+    current = sched[-1][1]                 # before the first slot: the last one from yesterday
+    for at, layout in sched:
+        if mins >= at:
+            current = layout
+    if current == "morning" and now.weekday() >= 5 and not cfg.get("calendar_weekend_morning"):
+        current = "day"
+    return current
+
+
+def on_day(items, day):
+    return [i for i in items if i["first"] <= day <= i["last"]]
+
+
+def _rank(i):
+    return (-i.get("weight", 1), 0 if i["kind"] in ("span", "allday") else 1, i.get("sort") or dt.time())
+
+
+MORNING_COLUMNS = 5
+
+
+def morning_view(items, cfg, today):
+    folks = people(cfg)
+    todays = [i for i in on_day(items, today) if i.get("weight", 1) > 0]
+    cols = []
+    for p in folks:
+        mine = sorted((i for i in todays if i["who"] == p["key"]),
+                      key=lambda i: (i["kind"] not in ("span", "allday"), i.get("sort") or dt.time()))
+        cols.append({"name": p["name"], "key": p["key"], "colour": p["colour"], "items": mine})
+    shown = {p["key"] for p in folks[:MORNING_COLUMNS]}
+    cols = cols[:MORNING_COLUMNS]
+    home = sorted((i for i in todays if i["who"] not in shown),     # shared, or past the last column
+                  key=lambda i: (i["kind"] not in ("span", "allday"), i.get("sort") or dt.time()))
+    tomorrow = today + dt.timedelta(days=1)
+    nxt = sorted((i for i in on_day(items, tomorrow) if i.get("weight", 1) > 0 and i["kind"] != "line"
+                  and not (i["kind"] == "span" and i["first"] < tomorrow)), key=_rank)[:4]
+    nxt.sort(key=lambda i: (i["kind"] == "timed", i.get("sort") or dt.time()))
+    return {"date": today, "columns": cols, "home": home, "tomorrow": nxt}
+
+
+def _backdrop(i, start, end):
+    """A stretch covering the whole window ('School holidays') says nothing as a bar."""
+    return i["first"] <= start and i["last"] >= end
+
+
+# The week picture grows upwards to fit what the week holds, up to these limits: taller
+# is fine, since a child's stays between homes are always there.
+WEEK_LANES, WEEK_ROWS = 3, 4
+
+
+def week_view(items, today, days=7):
+    end = today + dt.timedelta(days=days - 1)
+    live = [i for i in items if i["kind"] == "span" and i["last"] >= today
+            and i["first"] <= end and i.get("weight", 1) > 0]
+    notes = [i for i in live if _backdrop(i, today, end)]
+    spans = sorted((i for i in live if not _backdrop(i, today, end)),
+                   key=lambda i: (-i.get("weight", 1), i["first"]))
+    bars = _pack(spans, WEEK_LANES)
+    cols = []
+    for n in range(days):
+        d = today + dt.timedelta(days=n)
+        picks = sorted((i for i in on_day(items, d) if i["kind"] in ("allday", "timed")
+                        and i.get("weight", 1) > 0), key=_rank)[:WEEK_ROWS]
+        cols.append({"date": d, "items": picks})
+    return {"start": today, "days": cols, "spans": [s for _, s in bars], "bars": bars, "notes": notes}
+
+
+def _pack(spans, lanes_n):
+    """Put spans into lanes without overlaps, most important first; a person keeps one
+    lane where they can. Returns [(lane, span)]; spans that don't fit are left out."""
+    lanes, placed, by_who = [[] for _ in range(lanes_n)], [], {}
+    for s in spans:
+        order = ([by_who[s["who"]]] if s["who"] in by_who else []) + list(range(lanes_n))
+        for ln in order:
+            if all(s["first"] > o["last"] or s["last"] < o["first"] for o in lanes[ln]):
+                lanes[ln].append(s)
+                by_who.setdefault(s["who"], ln)
+                placed.append((ln, s))
+                break
+    return placed
+
+
+def weeks_view(items, today, days=35):
+    end = today + dt.timedelta(days=days - 1)
+    live = [i for i in items if i["kind"] == "span" and i["last"] >= today
+            and i["first"] <= end and i.get("weight", 1) > 0]
+    notes = [i for i in live if _backdrop(i, today, end)]
+    spans = sorted((i for i in live if not _backdrop(i, today, end)),
+                   key=lambda i: (-i.get("weight", 1), i["first"]))
+    placed = _pack(spans, 3)
+    marks = sorted((i for i in items if i["kind"] in ("allday", "timed") and today <= i["first"] <= end
+                    and i.get("weight", 1) >= 3), key=lambda i: i["first"])
+    return {"start": today, "days": days, "bars": placed, "marks": marks, "notes": notes}
+
+
+# ----------------------------------------------------------------------------- drawing helpers
+
+_fonts = {}
+FONT_FILES = {
+    ("serif", 500): "CormorantGaramond-Medium.ttf", ("serif", 600): "CormorantGaramond-SemiBold.ttf",
+    ("serif-italic", 500): "CormorantGaramond-MediumItalic.ttf",
+    ("sans", 400): "Inter-Regular.ttf", ("sans", 600): "Inter-SemiBold.ttf", ("sans", 700): "Inter-Bold.ttf",
+}
+
+
+def font(kind, size, weight=400):
+    """A bundled font at `size` design pixels (scaled to 4K here)."""
+    k = (kind, weight, size)
+    if k not in _fonts:
+        name = FONT_FILES.get((kind, weight)) or FONT_FILES[(kind, 500 if kind.startswith("serif") else 400)]
+        try:
+            _fonts[k] = ImageFont.truetype(os.path.join(FONT_DIR, name), round(size * S))
+        except OSError:
+            _fonts[k] = ImageFont.load_default()
+    return _fonts[k]
+
+
+def rgb(hexstr, alpha=255):
+    """'#6FA8E8' -> RGBA. Anything unreadable ("navy", "#fff") gets the home colour."""
+    try:
+        h = str(hexstr).lstrip("#")
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha) if len(h) == 6 else rgb(HOME_COLOUR, alpha)
+    except ValueError:
+        return rgb(HOME_COLOUR, alpha)
+
+
+def fit(draw, text, f, max_w):
+    """`text`, cut with an ellipsis to fit `max_w` real pixels."""
+    if draw.textlength(text, font=f) <= max_w:
+        return text
+    while text and draw.textlength(text + "…", font=f) > max_w:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def fit_label(draw, item, f, max_w, suffix=""):
+    """The item's label if it fits, else its short form, else the short form cut."""
+    for s in (item["label"] + suffix, item.get("short", item["label"]) + suffix):
+        if draw.textlength(s, font=f) <= max_w:
+            return s
+    return fit(draw, item.get("short", item["label"]) + suffix, f, max_w)
+
+
+def frost(img, box, radius=18, tint=(12, 16, 24, 168)):
+    """A frosted-glass panel: the picture behind it blurred and darkened, rounded corners.
+    `box` and `radius` are in design pixels."""
+    x0, y0, x1, y1 = (round(v * S) for v in box)
+    region = img.crop((x0, y0, x1, y1)).filter(ImageFilter.GaussianBlur(18 * S))
+    layer = Image.new("RGBA", region.size, tint)
+    region = Image.alpha_composite(region.convert("RGBA"), layer)
+    mask = Image.new("L", region.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, region.size[0] - 1, region.size[1] - 1),
+                                           radius=round(radius * S), fill=255)
+    img.paste(region.convert("RGB"), (x0, y0), mask)
+
+
+def text(draw, xy, s, f, fill, anchor="la"):
+    draw.text((round(xy[0] * S), round(xy[1] * S)), s, font=f, fill=fill, anchor=anchor)
+
+
+def rrect(draw, box, r, fill):
+    draw.rounded_rectangle(tuple(round(v * S) for v in box), radius=round(r * S), fill=fill)
+
+
+def caption(draw, xy, s):
+    """The aerial's own caption (Apple's place name), quiet, with a soft shadow."""
+    if not s:
+        return
+    f = font("sans", 12)
+    text(draw, (xy[0] + 0.5, xy[1] + 0.7), s, f, (0, 0, 0, 120))
+    text(draw, xy, s, f, (233, 238, 242, 255))
+
+
+CREAM, INK, MUTED_DARK = (246, 241, 232, 255), (20, 20, 26, 255), (201, 192, 179, 255)
+
+
+def _base(art):
+    img = art.convert("RGB")
+    if img.size != (W, H):
+        img = img.resize((W, H), Image.LANCZOS)
+    return img
+
+
+# ----------------------------------------------------------------------------- the three pictures
+
+def draw_week(art, view, folks, place=""):
+    """Picture A: the week at a glance, along the bottom over the art. The panel is as tall
+    as the week needs: up to WEEK_LANES rows of stays and WEEK_ROWS events a day."""
+    img = _base(art)
+    n = len(view["days"])
+    rows = max([1] + [min(WEEK_ROWS, len(day["items"])) for day in view["days"]])
+    lanes = 1 + max([-1] + [ln for ln, _ in view["bars"]])
+    items_y = 680 - rows * 26 - 10           # with two of each this is the original layout
+    spans_y = items_y - lanes * 30 - 4
+    head_y = spans_y - 36
+    top = head_y - 18
+    frost(img, (24, top, 1256, 696))
+    d = ImageDraw.Draw(img, "RGBA")
+    caption(d, (40, top - 24), place)
+    note = _note(view["notes"])
+    if note:
+        caption(d, (1240 - d.textlength(note, font=font("sans", 12)) / S, top - 24), note)
+    left, width = 44, 1192
+    colw = width / n
+    for k, day in enumerate(view["days"]):
+        x = left + k * colw
+        if k:
+            d.line([(round(x * S), round((head_y - 2) * S)), (round(x * S), round(680 * S))],
+                   fill=(246, 241, 232, 36), width=S)
+        today = k == 0
+        name = "Today" if today else day["date"].strftime("%a")
+        date = day["date"].strftime("%a %-d") if today else str(day["date"].day)
+        fs = font("serif", 24, 600)
+        text(d, (x + 8, head_y), name, fs, (255, 255, 255, 255) if today else (233, 226, 214, 255))
+        nx = x + 8 + d.textlength(name, font=fs) / S + 8
+        text(d, (nx, head_y + 8), date, font("sans", 13), MUTED_DARK)
+        y = items_y
+        for it in day["items"][:WEEK_ROWS]:
+            rrect(d, (x + 8, y + 2, x + 12, y + 18), 2, rgb(colour_for(it["who"], folks)))
+            f = font("sans", 15)
+            text(d, (x + 19, y), fit_label(d, it, f, (colw - 30) * S), f, CREAM)
+            y += 26
+    for lane, sp in view["bars"]:
+        a = max(0, (sp["first"] - view["start"]).days)
+        b = min(n - 1, (sp["last"] - view["start"]).days)
+        x0, x1 = left + a * colw + 4, left + (b + 1) * colw
+        y0 = spans_y + lane * 30
+        open_right = (sp["last"] - view["start"]).days >= n
+        rrect(d, (x0, y0, x1 - (0 if open_right else 4), y0 + 24), 6, rgb(colour_for(sp["who"], folks)))
+        suffix = f", until {sp['last'].strftime('%a %-d')}"
+        f = font("sans", 14, 600)
+        text(d, (x0 + 10, y0 + 4), fit_label(d, sp, f, (x1 - x0 - 20) * S, suffix), f, INK)
+    return img
+
+
+def _note(spans):
+    if not spans:
+        return ""
+    s = spans[0]
+    return f"{s['label']} until {s['last'].strftime('%-d %B')}"
+
+
+def draw_weeks(art, view, folks, place=""):
+    """Picture B: the next five weeks as one timeline."""
+    img = _base(art)
+    frost(img, (24, 492, 1256, 696))
+    d = ImageDraw.Draw(img, "RGBA")
+    caption(d, (40, 470), place)
+    left, width, n = 44, 1192, view["days"]
+    dw = width / n
+    start = view["start"]
+    end = start + dt.timedelta(days=n - 1)
+    f_head = font("sans", 11, 600)
+    text(d, (44, 508), "THE NEXT FIVE WEEKS", f_head, MUTED_DARK)
+    note = _note(view["notes"])
+    if note:
+        text(d, (1236, 508), fit(d, note, font("sans", 12), 600 * S), font("sans", 12), MUTED_DARK, anchor="ra")
+    top, bottom = 530, 680
+    for k in range(n):                       # weekends, then today
+        day = start + dt.timedelta(days=k)
+        if day.weekday() >= 5:
+            d.rectangle((round((left + k * dw) * S), round(top * S), round((left + (k + 1) * dw) * S),
+                         round(bottom * S)), fill=(246, 241, 232, 15))
+    rrect(d, (left, top, left + dw, bottom), 4, (246, 241, 232, 41))
+    text(d, (left + 4, top), "Today", font("sans", 12, 700), (255, 255, 255, 255))
+    f_mon = font("sans", 12, 600)
+    for k in range(1, n):
+        day = start + dt.timedelta(days=k)
+        if day.weekday() == 0:
+            x = left + k * dw
+            d.line([(round(x * S), round(top * S)), (round(x * S), round(bottom * S))], fill=(246, 241, 232, 72), width=S)
+            # The month is spelled out on the first Monday shown and the first of each new month.
+            label = day.strftime("Mon %-d %b") if (k < 7 or day.day <= 7) else str(day.day)
+            text(d, (x + 5, top), label, f_mon, (233, 226, 214, 255))
+    # Big days: two rows, each label placed where it doesn't run into the one before it.
+    f_mark = font("sans", 13)
+    rows_end = [-1e9, -1e9]
+    for m in view["marks"]:
+        k = (m["first"] - start).days
+        x = left + k * dw + 13
+        w = 12 + d.textlength(m["label"], font=f_mark) / S
+        row = next((r for r in (0, 1) if x > rows_end[r] + 10), None)
+        if row is None or x + w > left + width:
+            continue
+        y = top + 22 + row * 19
+        d.ellipse((round(x * S), round((y + 4.5) * S), round((x + 7) * S), round((y + 11.5) * S)), fill=CREAM)
+        text(d, (x + 12, y), m["label"], f_mark, CREAM)
+        rows_end[row] = x + w
+    f_bar = font("sans", 12, 600)
+    for lane, sp in view["bars"]:
+        a = max(0, (sp["first"] - start).days)
+        b = min(n - 1, (sp["last"] - start).days)
+        x0, x1 = left + a * dw + 1, left + (b + 1) * dw - 1
+        y0 = top + 64 + lane * 26
+        rrect(d, (x0, y0, x1, y0 + 22), 5, rgb(colour_for(sp["who"], folks)))
+        suffix = "" if sp["last"] <= end else f" until {sp['last'].strftime('%-d %b')}"
+        text(d, (x0 + 6, y0 + 4), fit_label(d, sp, f_bar, (x1 - x0 - 12) * S, suffix), f_bar, INK)
+    return img
+
+
+def draw_morning(art, view, folks, place="", weather=None):
+    """06:30 to 08:30: today in detail on a paper panel beside a slice of the art."""
+    img = _base(art)
+    d = ImageDraw.Draw(img, "RGBA")
+    d.rectangle((500 * S, 0, W, H), fill=(245, 241, 234, 255))
+    if place:
+        pill = d.textlength(place, font=font("sans", 12, 600)) / S + 30
+        rrect(d, (24, 678, 24 + pill, 708), 15, (12, 16, 24, 158))
+        text(d, (39, 685), place, font("sans", 12, 600), CREAM)
+    ink, muted, rule = (42, 38, 34, 255), (107, 98, 87, 255), (214, 206, 194, 255)
+    x, y, width = 556, 50, 668
+    day = view["date"]
+    text(d, (x, y), "GOOD MORNING · THE PLAN FOR", font("sans", 13, 600), muted)
+    text(d, (x, y + 18), day.strftime("%A %-d %B"), font("serif", 60, 500), ink)
+    y += 104
+    bits = [((i["time"] + " ") if i["kind"] in ("timed", "line") else "") + i["label"] for i in view["home"]]
+    if weather:
+        bits.append(weather)
+    line = " · ".join(b for b in bits if b)
+    f = font("sans", 18)
+    for n, ln in enumerate(_wrap2(d, line, f, width * S)):
+        text(d, (x, y + n * 26), ln, f, (74, 68, 61, 255))
+    y += 64
+    d.line([(x * S, y * S), ((x + width) * S, y * S)], fill=rule, width=S)
+    y += 30
+    cols = view["columns"] or [{"name": "Everyone", "colour": HOME_COLOUR, "items": view["home"], "key": HOME_KEY}]
+    gap = 22
+    cw = (width - gap * (len(cols) - 1)) / len(cols)
+    col_bottom = y
+    for c, col in enumerate(cols):
+        cx = x + c * (cw + gap)
+        rrect(d, (cx, y, cx + 26, y + 26), 13, rgb(col["colour"]))
+        text(d, (cx + 13, y + 13), col["name"][:1], font("sans", 13, 700), INK, anchor="mm")
+        text(d, (cx + 34, y + 1), col["name"], font("sans", 19, 600), ink)
+        yy = y + 44
+        shown = col["items"][:4] or [{"label": "Nothing booked", "time": "", "kind": "none"}]
+        for it in shown:
+            t = it.get("time") or ("All day" if it["kind"] in ("allday", "span") else "")
+            f = font("sans", 19)
+            lines = _wrap2(d, it["label"], f, (cw - 16) * S)
+            h = (20 if t else 0) + 25 * len(lines)
+            d.rectangle((round(cx * S), round(yy * S), round((cx + 4) * S), round((yy + h) * S)), fill=rgb(col["colour"]))
+            if t:
+                text(d, (cx + 15, yy), t, font("sans", 15), muted)
+            for n, ln in enumerate(lines):
+                text(d, (cx + 15, yy + (20 if t else 0) + n * 25), ln, f, ink)
+            yy += h + 18
+        col_bottom = max(col_bottom, yy)
+    y = col_bottom + 10
+    d.line([(x * S, y * S), ((x + width) * S, y * S)], fill=rule, width=S)
+    y += 26
+    if view["tomorrow"]:
+        text(d, (x, y), "Tomorrow", font("serif-italic", 28, 500), ink)
+        parts = [((i.get("time") + " ") if i["kind"] == "timed" else "") + i["label"] for i in view["tomorrow"]]
+        f = font("sans", 18)
+        for n, ln in enumerate(_wrap2(d, " · ".join(parts), f, width * S)):
+            text(d, (x, y + 40 + n * 26), ln, f, (74, 68, 61, 255))
+    return img
+
+
+def _wrap2(draw, s, f, max_w, max_lines=2):
+    words, lines, cur = s.split(), [], ""
+    for w in words:
+        trial = (cur + " " + w).strip()
+        if draw.textlength(trial, font=f) <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = fit(draw, lines[-1] + " …", f, max_w)
+    return lines
+
+
+# ----------------------------------------------------------------------------- weather
+
+def forecast_line(lat, lon, get=None):
+    """'31° and sunny: hats and water bottles' for today, from open-meteo (keyless)."""
+    if lat is None or lon is None:
+        return None
+    if get is None:
+        import requests
+        get = requests.get
+    try:
+        r = get("https://api.open-meteo.com/v1/forecast",
+                params={"latitude": lat, "longitude": lon, "daily": "temperature_2m_max,weathercode",
+                        "timezone": "auto", "forecast_days": 1}, timeout=15).json()
+        hi = round(r["daily"]["temperature_2m_max"][0])
+        code = int(r["daily"]["weathercode"][0])
+    except Exception:
+        return None
+    sky = ("sunny" if code <= 1 else "partly cloudy" if code <= 3 else "foggy" if code <= 48
+           else "showers" if code <= 67 or 80 <= code <= 82 else "snow" if code <= 86 else "storms")
+    wear = ("raincoats" if sky in ("showers", "storms") else "hats and water bottles" if hi >= 30
+            else "warm layers" if hi <= 12 else "")
+    return f"{hi}° and {sky}" + (f": {wear}" if wear else "")
+
+
+# ----------------------------------------------------------------------------- the whole job
+
+def signature(layout, today, items):
+    """Changes when what the wall should show changes, so a refresh can skip re-uploading."""
+    blob = json.dumps([layout, today.isoformat()] + sorted(
+        [i.get("label", i["title"]), i["who"], i["first"].isoformat(), i["last"].isoformat(),
+         i.get("time", ""), i.get("weight", 1)] for i in items), default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()[:16]
+
+
+def prepare(cfg, cfg_dir, now=None, events=None, post=None):
+    """Read, decide and word: everything the pictures need, plus the layout for `now`."""
+    now = now or dt.datetime.now()
+    today = now.date()
+    layout = layout_at(cfg, now)
+    if layout == "art":
+        return {"layout": "art", "today": today, "items": [], "sig": signature("art", today, [])}
+    if events is None:
+        events = read_events(cfg, today, today + dt.timedelta(days=35), cfg_dir)
+    items = label_items(build_items(events, cfg), cfg, cfg_dir, post)
+    return {"layout": layout, "today": today, "items": items, "sig": signature(layout, today, items)}
+
+
+def overlay(art, plan, cfg, index=0, place="", weather=None):
+    """Draw the planned layout over one piece. Daytime pieces alternate week (even index)
+    and five weeks (odd index), so the TV's slideshow shows both."""
+    folks = people(cfg)
+    if plan["layout"] == "morning":
+        return draw_morning(art, morning_view(plan["items"], cfg, plan["today"]), folks, place, weather)
+    if plan["layout"] == "day":
+        if index % 2 == 0:
+            return draw_week(art, week_view(plan["items"], plan["today"]), folks, place)
+        return draw_weeks(art, weeks_view(plan["items"], plan["today"]), folks, place)
+    return _base(art)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--export":
+        export(sys.argv[2])

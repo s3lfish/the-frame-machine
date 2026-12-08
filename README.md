@@ -214,6 +214,54 @@ Host networking lets the container discover and wake the TV (works on Linux/Pi; 
 Desktop for Mac). `~/.config/frame` is mounted in, so the pairing token, settings and history
 persist. For scheduled changes, set the schedule in the panel (writes cron inside the container).
 
+## Family calendar (optional)
+
+The Frame can carry the family's calendar over the art, so a glance from the couch tells you
+what the week and the month ahead look like. Detail stays on your phone or computer; the wall
+gives the broad shape.
+
+- **06:30 to 08:30, today in detail.** A paper panel beside a slice of the art: a column per
+  person, the weather and what to wear, and tomorrow's first things. Weekends skip it unless
+  you turn it on.
+- **08:30 to 21:00, the week and the next five weeks.** The pieces the TV's slideshow cycles
+  alternate between the week at a glance (each day's one or two highlights, stays and trips
+  as labelled bars) and a five-week timeline (stretches as bars, big days as markers).
+- **After 21:00, art only.**
+
+The times are yours to set in the panel. Every 15 minutes a small job checks whether the
+wall should change (a new event, a new day, the next layout) and only then redraws the
+pieces already on the TV. It never wakes the TV and never interrupts someone watching.
+
+**Where the events come from.** On a Mac, straight from the Calendar app (no account or
+password involved). macOS only lets an app that says why it wants your calendars read them,
+so the first check builds a tiny helper app, **Frame Calendar**, in `~/.config/frame/`, and the
+panel and the background job read through it. Run this once on that Mac and click **Allow** when
+macOS asks whether Frame Calendar may access your calendars:
+
+```bash
+python3 frame_push.py --calendar-check
+```
+
+On Linux or Docker, point `calendar_source` in config.json at a JSON file of events instead.
+
+**What appears is decided by plain rules, set in the panel:** each calendar can be off, shown
+in full, or shrunk to one line a day (a busy work calendar becomes "Alex at work 08:00 to
+14:30"; a day off or leave still shows); words that keep an event off the wall (surprises,
+secrets, anything private); duplicates across calendars (three holiday calendars, two
+birthday ones) shown once; and a household list, so a name in a title gives the event that
+person's colour.
+
+**Short labels (optional).** Claude rewrites what's left into short labels
+("Players/Staff & Families Xmas Brunch – Indoor Facility" becomes "Club Xmas brunch") and
+says which days matter most. Only event titles and calendar names are sent, once per new
+title (labels are cached in `~/.config/frame/calendar_labels.json`). It uses the same
+Anthropic key as the made-up captions; without one, titles are tidied instead.
+
+```bash
+python3 frame_push.py --calendar-preview /tmp/cal.jpg    # draws now's layout (and /tmp/cal-2.jpg), TV untouched
+python3 frame_push.py --calendar-refresh                 # what the 15-minute job runs
+```
+
 ## Command line (optional)
 
 Prefer the terminal? `frame_push.py` does everything via flags (they override `config.json`):

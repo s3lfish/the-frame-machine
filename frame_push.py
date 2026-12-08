@@ -29,6 +29,7 @@ try:                                    # optional: face detection for --googly 
     import cv2, numpy as np
 except Exception:
     cv2 = None
+import family_calendar as fcal
 
 warnings.filterwarnings("ignore")
 
@@ -240,6 +241,7 @@ DEFAULTS = {"mac": "", "ip": None, "description": "made-up", "content": "museum"
             "fill": True, "fill_tolerance": 0.2, "fill_mat": True, "max_upscale": 1.6,
             "exclude_terms": ["church", "temple", "cathedral", "mosque", "protest", "homeless", "portrait"],
             "layout_version": 2}
+DEFAULTS.update(fcal.CAL_DEFAULTS)
 # layout_version 2 (2026-11): fullscreen by default. A config saved before it is moved over
 # once: label off, smart fill on a blurred backdrop, and modern sources instead of museums.
 LAYOUT_VERSION = 2
@@ -260,6 +262,10 @@ HISTORY_MAX = 40                            # how many past pieces (and their im
 SHOWN = os.path.join(CFG, "shown.json")
 SHOWN_MAX = 1000
 LAST_PIECES = []                            # meta of pieces prepped this run (for status)
+# The family calendar: clean (calendar-free) copies of the pieces on the TV, so the calendar
+# can be redrawn on them without fetching new art, and what was last drawn.
+CAL_STATE = os.path.join(CFG, "calendar_state.json")
+CAL_CLEAN = os.path.join(CFG, "calendar_clean")
 
 def history_navlist():
     """History entries whose saved image still exists — the pieces you can browse back to."""
@@ -2210,11 +2216,279 @@ def _gather(args, mat_rgb, count):
             print("  ★ no fresh art — reshowing a favourite"); return [fav]
     return paths
 
+# ---------- family calendar ----------
+def _cal_lock(wait=True):
+    """An exclusive lock shared by art changes and calendar refreshes, so one can't delete
+    the clean copies the other is drawing on. Returns the open lock file, or None if `wait`
+    is False and the other holds it. The lock goes when the file is closed or the process ends."""
+    try:
+        import fcntl
+    except ImportError:                          # not on macOS/Linux: no contention to guard
+        return open(os.devnull, "w")
+    os.makedirs(CFG, exist_ok=True)
+    f = open(os.path.join(CFG, "calendar.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return f
+    except OSError:
+        f.close()
+        return None
+
+def _cal_state():
+    try:
+        st = json.load(open(CAL_STATE))
+        return st if isinstance(st, dict) else {}
+    except Exception:
+        return {}
+
+def _cal_save(st):
+    try:
+        os.makedirs(CFG, exist_ok=True)
+        json.dump(st, open(CAL_STATE, "w"), indent=1)
+    except Exception as e:
+        print(f"  ! calendar state not saved: {str(e)[:80]}", file=sys.stderr)
+
+def _place(piece):
+    """The caption shown under the calendar: an aerial's place name, a short title otherwise."""
+    t = " ".join(str((piece or {}).get("title") or "").split())
+    return t if 0 < len(t) <= 40 else ""
+
+def calendar_plan(cfg):
+    """Read, decide and word the calendar for now; None (and the art goes up plain) if the
+    calendar can't be read, so a calendar problem never stops the art changing."""
+    try:
+        return fcal.prepare(cfg, CFG)
+    except Exception as e:
+        print(f"  ! calendar skipped: {str(e)[:200]}", file=sys.stderr)
+        return None
+
+def _weather_line(cfg):
+    if not cfg.get("calendar_weather", True):
+        return None
+    lat, lon = cfg.get("latitude"), cfg.get("longitude")
+    if lat is None or lon is None:
+        try:
+            lat, lon = _geolocate()
+        except Exception:
+            return None
+    return fcal.forecast_line(lat, lon)
+
+def _flip(plan, n_pieces, now=None):
+    """With a single piece there is nothing to alternate across, so the day layout swaps
+    between the week and the five weeks every hour instead."""
+    now = now or datetime.datetime.now()
+    return (now.hour % 2) if (n_pieces == 1 and plan["layout"] == "day") else 0
+
+def calendar_render(clean, plan, cfg, flip=0):
+    """Draw the plan on each clean piece; returns the paths to upload."""
+    os.makedirs(TMP, exist_ok=True)
+    weather = _weather_line(cfg) if plan["layout"] == "morning" else None
+    out = []
+    for n, c in enumerate(clean):
+        img = fcal.overlay(Image.open(c["file"]), plan, cfg, index=n + flip, place=c.get("place", ""),
+                           weather=weather)
+        p = os.path.join(TMP, f"calendar_{n}.jpg")
+        img.save(p, "JPEG", quality=JPEG_Q)
+        out.append(p)
+    return out
+
+def calendar_uploads(paths, pieces, cfg, keep):
+    """For a normal art change: keep clean copies of the new pieces (plus the newest older
+    ones, up to `keep`, so the TV's slideshow still has several), and return
+    (paths to upload, state to save once they're up). Older uploads can't simply be left on
+    the TV, because their calendar would go out of date; they're redrawn and re-sent."""
+    if not cfg.get("calendar_enabled"):
+        return paths, None
+    plan = calendar_plan(cfg)
+    if not plan:
+        return paths, None
+    os.makedirs(CAL_CLEAN, exist_ok=True)
+    stamp = time.time_ns()                      # unique even for two runs in one second
+    fresh = []
+    for n, p in enumerate(paths):
+        c = os.path.join(CAL_CLEAN, f"{stamp}_{n}.jpg")
+        shutil.copy(p, c)
+        fresh.append({"file": c, "place": _place(pieces[n] if n < len(pieces) else {})})
+    older = [c for c in _cal_state().get("clean", []) if os.path.exists(c.get("file", ""))]
+    clean = (fresh + older)[:max(keep, len(fresh))]
+    flip = _flip(plan, len(clean))
+    try:
+        out = calendar_render(clean, plan, cfg, flip)
+    except Exception as e:                       # a drawing problem never stops the art changing
+        print(f"  ! calendar not drawn: {str(e)[:200]}", file=sys.stderr)
+        calendar_discard({"clean": fresh})
+        return paths, None
+    return out, {"sig": f"{plan['sig']}:{flip}", "layout": plan["layout"], "clean": clean,
+                 "fresh": [c["file"] for c in fresh]}
+
+def calendar_discard(state):
+    """An upload that didn't fully go up: remove the clean copies made for it, keeping any
+    the TV still has from before."""
+    keep = {c.get("file") for c in _cal_state().get("clean", [])}
+    for c in (state or {}).get("clean", []):
+        f = c.get("file")
+        if f and f not in keep and os.path.exists(f):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+
+def calendar_commit(state):
+    """After a successful upload: remember what's on the TV and drop clean copies it no longer has."""
+    if not state:
+        return
+    state = {k: v for k, v in state.items() if k != "fresh"}
+    _cal_save(state)
+    keep = {c["file"] for c in state["clean"]}
+    try:
+        for f in os.listdir(CAL_CLEAN):
+            full = os.path.join(CAL_CLEAN, f)
+            if full not in keep:
+                os.remove(full)
+    except Exception:
+        pass
+
+def calendar_refresh(args):
+    """--calendar-refresh (run every 15 minutes): redraw the calendar on the pieces already on
+    the TV when what it should show has changed: a new event, a new day, or the next layout
+    in the day's schedule. Never wakes the TV and never interrupts someone watching."""
+    lock = _cal_lock(wait=False)
+    if lock is None:
+        print("An art change is under way; the calendar waits for the next check.")
+        return
+    try:
+        return _calendar_refresh(args)
+    finally:
+        lock.close()
+
+def _calendar_refresh(args):
+    cfg = load_config()
+    if not cfg.get("calendar_enabled"):
+        print("The family calendar is off.")
+        return
+    st = _cal_state()
+    clean = [c for c in st.get("clean", []) if os.path.exists(c.get("file", ""))]
+    if not clean:
+        print("No pieces to draw on yet: the next art change adds the calendar.")
+        return
+    plan = calendar_plan(cfg)
+    if not plan:
+        return
+    flip = _flip(plan, len(clean))
+    sig = f"{plan['sig']}:{flip}"
+    if sig == st.get("sig") and not args.force:
+        print("Calendar unchanged.")
+        return
+    ip = locate_frame(args)
+    if not ip:
+        print("The Frame isn't answering (off or asleep); trying again next time.")
+        return
+    art = open_art(args, ip)
+    if not args.force and tv_in_use(art):
+        print("The TV is being watched right now; trying again next time.")
+        return
+    paths = calendar_render(clean, plan, cfg, flip)
+    ids = []
+    for p in paths:
+        for attempt in range(1, args.upload_retries + 1):
+            try:
+                ids.append(art.upload(open(p, "rb").read(), file_type="JPEG", matte="none"))
+                break
+            except Exception as e:
+                print(f"  ! upload retry {attempt}/{args.upload_retries}: {str(e)[:120]}", file=sys.stderr)
+                time.sleep(2)
+                try:
+                    art = open_art(args, ip)
+                except Exception:
+                    pass
+        time.sleep(0.5)
+    if len(ids) < len(paths):
+        print("Not every piece went up; leaving the old ones and trying again next time.", file=sys.stderr)
+        if ids:
+            _delete_ids(art, ids)
+        return
+    art.select_image(ids[0], show=True)
+    prune_uploads(art, keep=ids, recent=len(ids))
+    _cal_save({"sig": sig, "layout": plan["layout"], "clean": clean})
+    json.dump(ids, open(STATE, "w"))
+    try:
+        shutil.copy(paths[0], CURRENT_IMG)
+    except Exception:
+        pass
+    print(f"Calendar redrawn ({plan['layout']}) on {len(ids)} piece(s).")
+
+def calendar_check(args):
+    """--calendar-check: run by hand on the Mac to build the Frame Calendar reader app, let
+    macOS ask once for calendar access, and see what the wall would show."""
+    cfg = load_config()
+    now = datetime.datetime.now()
+    first, last = now.date(), now.date() + datetime.timedelta(days=35)
+    if sys.platform == "darwin" and (cfg.get("calendar_source") or "eventkit") == "eventkit":
+        try:
+            app = fcal.install_helper(CFG, sys.executable, os.path.abspath(fcal.__file__))
+        except Exception as e:
+            print(f"Couldn't build the calendar reader app: {e}")
+            return 1
+        print(f"Calendar reader ready: {app}")
+        print("If macOS asks whether Frame Calendar may access your calendars, click Allow "
+              "(it waits up to two minutes).")
+    events = fcal.read_events(cfg, first, last, CFG)
+    cals = sorted({e["cal"] for e in events})
+    print(f"Calendar access OK. {len(events)} event(s) in the next five weeks, from: {', '.join(cals) or 'none'}")
+    try:
+        print("Calendars on this Mac: " + ", ".join(fcal.calendar_names(cfg, CFG)))
+    except Exception:
+        pass
+    plan = fcal.prepare(cfg, CFG, now=now, events=events)
+    print(f"Layout now: {plan['layout']}")
+    for i in sorted(plan["items"], key=lambda i: (i["first"], i.get("sort") or datetime.time())):
+        if i["first"] <= now.date() + datetime.timedelta(days=6):
+            print(f"  {i['first']}  {i['kind']:6}  w{i.get('weight', 1)}  {i['who']:4}  {i.get('label', i['title'])}")
+
+def calendar_list():
+    """--calendar-list: the calendar names this machine can see, as JSON (for the panel)."""
+    cfg = load_config()
+    try:
+        print(json.dumps({"ok": True, "calendars": fcal.calendar_names(cfg, CFG)}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "calendars": [], "message": str(e)[:300]}))
+
+def calendar_preview(args, out):
+    """--calendar-preview PATH: draw the calendar for now on the newest clean piece (or a
+    plain background) without touching the TV. A second file, PATH with -2, shows the other
+    daytime picture. --calendar-config JSON previews settings that aren't saved yet."""
+    cfg = dict(load_config(), calendar_enabled=True)
+    if getattr(args, "calendar_config", None):
+        cfg.update({k: v for k, v in json.loads(args.calendar_config).items() if k.startswith("calendar_")})
+    plan = fcal.prepare(cfg, CFG)
+    if plan["layout"] == "art":                 # show what the day layout would look like
+        plan = fcal.prepare(cfg, CFG, now=datetime.datetime.combine(datetime.date.today(), datetime.time(12)))
+    clean = [c for c in _cal_state().get("clean", []) if os.path.exists(c.get("file", ""))][:1]
+    if not clean:
+        os.makedirs(TMP, exist_ok=True)
+        blank = os.path.join(TMP, "calendar_blank.jpg")
+        Image.new("RGB", CANVAS, (30, 52, 70)).save(blank, "JPEG", quality=JPEG_Q)
+        clean = [{"file": blank, "place": ""}]
+    clean = clean * 2
+    paths = calendar_render(clean, plan, cfg)
+    shutil.copy(paths[0], out)
+    root, ext = os.path.splitext(out)
+    shutil.copy(paths[1], f"{root}-2{ext or '.jpg'}")
+    print(f"Calendar preview written: {out} ({plan['layout']})")
+
 def run(args):
     if getattr(args, "watch", False):                     # watcher mode: wait for the TV, then push
         return _watch_loop(args)
     if getattr(args, "wipe", False):                      # destructive; renders and pushes nothing
         return do_wipe(args)
+    if getattr(args, "calendar_check", False):
+        return calendar_check(args)
+    if getattr(args, "calendar_preview", None):
+        return calendar_preview(args, args.calendar_preview)
+    if getattr(args, "calendar_refresh", False):
+        return calendar_refresh(args)
+    if getattr(args, "calendar_list", False):
+        return calendar_list()
     mat_rgb = MAT_COLORS[args.mat]
     if getattr(args, "tone_weights", None) is not None:   # live weights from the panel override config's
         global _TONE_WEIGHTS
@@ -2226,6 +2500,12 @@ def run(args):
         paths = _gather(args, mat_rgb, 1)
         if not paths:
             raise RuntimeError("No image to preview.")
+        cfg = load_config()
+        if cfg.get("calendar_enabled"):
+            plan = calendar_plan(cfg)
+            if plan:
+                paths = calendar_render([{"file": paths[0], "place": _place(LAST_PIECES[0] if LAST_PIECES else {})}],
+                                        plan, cfg)
         import shutil
         shutil.copy(paths[0], args.preview)
         print(f"Preview written: {args.preview}")
@@ -2280,9 +2560,11 @@ def run(args):
     except Exception as e:
         print(f"  ! couldn't reopen the art channel, using the first one: {str(e)[:100]}", file=sys.stderr)
 
-    print(f"Uploading {len(paths)} image(s)...")
+    cal_lock = _cal_lock(wait=True) if load_config().get("calendar_enabled") else None
+    upaths, cal_state = calendar_uploads(paths, LAST_PIECES, load_config(), args.keep)
+    print(f"Uploading {len(upaths)} image(s)...")
     ids, sent = [], []
-    for n, p in enumerate(paths):
+    for n, p in enumerate(upaths):
         data = open(p, "rb").read()
         for attempt in range(1, args.upload_retries + 1):
             try:
@@ -2308,8 +2590,17 @@ def run(args):
         art.select_image(ids[0], show=True)
         print(f"Displaying {ids[0]}")
 
-    if args.replace:
-        prune_uploads(art, keep=ids, recent=args.keep)
+    if cal_state and len(ids) < len(upaths):
+        calendar_discard(cal_state)          # a partial set: leave the calendar state as it was
+        cal_state = None
+    calendar_commit(cal_state)
+
+    # With the calendar on, every kept piece was redrawn and re-sent, so older uploads carry an
+    # out-of-date calendar and always go, --no-replace or not.
+    if args.replace or cal_state:
+        prune_uploads(art, keep=ids, recent=len(ids) if cal_state else args.keep)
+    if cal_lock:
+        cal_lock.close()
 
     if args.slideshow is not None:
         ensure_slideshow(art, args.slideshow)
@@ -2343,7 +2634,7 @@ def run(args):
     nav_set(len(history_navlist()) - 1)      # cursor at the newest
     write_status(True, f"Displayed {piece.get('title','art')}", {"content_id": ids[0], **piece})
     try:
-        shutil.copy(paths[0], CURRENT_IMG)
+        shutil.copy(upaths[0], CURRENT_IMG)
     except Exception:
         pass
     print(f"\nDone. {len(ids)} uploaded. Heartbeat: {HEARTBEAT}")
@@ -2455,6 +2746,16 @@ def main():
                     help="send Wake-on-LAN when the TV doesn't answer (off by default: it powers a "
                          "switched-off Frame up into live TV)")
     ap.add_argument("--upload-retries", type=int, default=3, help="retries per image on transient errors")
+    ap.add_argument("--calendar-refresh", dest="calendar_refresh", action="store_true",
+                    help="redraw the family calendar on the pieces already on the TV, if it changed")
+    ap.add_argument("--calendar-check", dest="calendar_check", action="store_true",
+                    help="grant calendar access (run once by hand on the Mac) and list what the wall would show")
+    ap.add_argument("--calendar-preview", dest="calendar_preview", default=None, metavar="PATH",
+                    help="draw the calendar for now to PATH (and PATH-2) without touching the TV")
+    ap.add_argument("--calendar-config", dest="calendar_config", default=None,
+                    help="JSON of calendar_* settings to preview without saving them")
+    ap.add_argument("--calendar-list", dest="calendar_list", action="store_true",
+                    help="print the calendars this machine can see, as JSON")
     ap.add_argument("--wipe", action="store_true",
                     help="DELETE every uploaded image from the TV and exit. Irreversible. "
                          "Samsung's own bundled art is left alone")
