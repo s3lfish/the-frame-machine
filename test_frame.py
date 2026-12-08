@@ -1663,19 +1663,28 @@ class FakeSlideshow:
 
     def set_slideshow_status(self, duration=0, type=True, category=2):
         self.sets.append(duration)
-        self.status = {"value": str(duration) if duration else "off", "category_id": f"MY-C000{category}"}
+        self.status = {"value": str(duration) if duration else "off", "category_id": f"MY-C000{category}",
+                       "type": "shuffleslideshow" if type else "slideshow"}
 
 
 class TestEnsureSlideshow(unittest.TestCase):
     def test_turns_it_on_over_my_photos(self):
         art = FakeSlideshow()
         self.assertTrue(fp.ensure_slideshow(art, 60))
-        self.assertEqual(art.status, {"value": "60", "category_id": "MY-C0002"})
+        self.assertEqual(art.status, {"value": "60", "category_id": "MY-C0002", "type": "shuffleslideshow"})
 
     def test_leaves_it_alone_when_already_right_so_the_timer_isnt_reset(self):
         art = FakeSlideshow("60", "MY-C0002")
         fp.ensure_slideshow(art, 60)
         self.assertEqual(art.sets, [])
+
+    def test_with_the_calendar_on_it_runs_in_order_so_week_and_month_take_turns(self):
+        art = FakeSlideshow("3", "MY-C0002")
+        art.status["type"] = "shuffleslideshow"
+        fp.ensure_slideshow(art, 3, shuffle=False)
+        self.assertEqual(art.status["type"], "slideshow")
+        fp.ensure_slideshow(art, 3, shuffle=False)
+        self.assertEqual(art.sets, [3])                                  # then left alone
 
     def test_zero_turns_it_off(self):
         art = FakeSlideshow("60", "MY-C0002")

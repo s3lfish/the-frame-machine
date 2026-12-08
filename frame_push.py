@@ -823,18 +823,22 @@ def prune_uploads(art, keep, recent=1, batch=20):
     except Exception as e:
         print(f"  ! prune skipped: {str(e)[:120]}", file=sys.stderr)
 
-def ensure_slideshow(art, minutes):
-    """Keep the TV's own shuffled slideshow over My Photos at `minutes` (0 = off). It runs on
-    the TV itself, so the kept pieces keep changing when nothing else is working. Only set
-    when it differs, so a push doesn't restart the TV's timer. (No auto-rotation fallback:
-    that call hangs on the QA43LS03B.)"""
+def ensure_slideshow(art, minutes, shuffle=True):
+    """Keep the TV's own slideshow over My Photos at `minutes` (0 = off). It runs on the TV
+    itself, so the kept pieces keep changing when nothing else is working. Shuffled, except
+    while the family calendar is on: in order, the week and month pictures (uploaded
+    alternately) take turns. Only set when it differs, so a push doesn't restart the TV's
+    timer. (No auto-rotation fallback: that call hangs on the QA43LS03B.)"""
     want = str(minutes) if minutes and minutes > 0 else "off"
+    kind = "shuffleslideshow" if shuffle else "slideshow"
     try:
         cur = art.get_slideshow_status() or {}
-        if str(cur.get("value")) == want and (want == "off" or cur.get("category_id") == "MY-C0002"):
+        if str(cur.get("value")) == want and (want == "off" or (cur.get("category_id") == "MY-C0002"
+                                                                 and cur.get("type", kind) == kind)):
             return True
-        art.set_slideshow_status(duration=max(0, minutes or 0), type=True, category=2)
-        print("Slideshow " + (f"every {minutes} min over the kept pieces" if want != "off" else "off"))
+        art.set_slideshow_status(duration=max(0, minutes or 0), type=shuffle, category=2)
+        print("Slideshow " + (f"every {minutes} min over the kept pieces"
+                              + ("" if shuffle else ", in order") if want != "off" else "off"))
         return True
     except Exception as e:
         print(f"  ! slideshow not set: {str(e)[:100]}", file=sys.stderr)
@@ -2409,6 +2413,8 @@ def _calendar_refresh(args):
         return
     art.select_image(ids[0], show=True)
     prune_uploads(art, keep=ids, recent=len(ids))
+    if args.slideshow is not None:
+        ensure_slideshow(art, args.slideshow, shuffle=False)
     _cal_save({"sig": sig, "layout": plan["layout"], "clean": clean})
     json.dump(ids, open(STATE, "w"))
     try:
@@ -2603,7 +2609,7 @@ def run(args):
         cal_lock.close()
 
     if args.slideshow is not None:
-        ensure_slideshow(art, args.slideshow)
+        ensure_slideshow(art, args.slideshow, shuffle=not cal_state)
 
     with open(HEARTBEAT, "w") as f:
         f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}  ip={ip}  uploaded={len(ids)}  replace={args.replace}\n")
