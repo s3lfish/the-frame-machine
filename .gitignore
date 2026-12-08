@@ -22,3 +22,5 @@ frame_preview.jpg
 
 # local dev context
 CLAUDE.md
+# family calendar dependability log, if config calendar_log points here
+calendar-log.tsv

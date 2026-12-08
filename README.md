@@ -233,6 +233,12 @@ The times are yours to set in the panel. Every 15 minutes a small job checks whe
 wall should change (a new event, a new day, the next layout) and only then redraws the
 pieces already on the TV. It never wakes the TV and never interrupts someone watching.
 
+While the calendar is on, the TV's own slideshow is switched off and the same 15-minute job
+moves to the next picture instead: on recent Frame firmware the TV's slideshow pops a "date
+uploaded" badge on every change, with no setting to hide it. Each job writes one line to
+`~/.config/frame/calendar_log.tsv` (or wherever `calendar_log` in config.json points), so you
+can see how often the TV was reachable.
+
 **Where the events come from.** On a Mac, straight from the Calendar app (no account or
 password involved). macOS only lets an app that says why it wants your calendars read them,
 so the first check builds a tiny helper app, **Frame Calendar**, in `~/.config/frame/`, and the

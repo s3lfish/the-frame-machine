@@ -380,9 +380,11 @@ class CarriedOnUploads(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="frame-cal-push-")
-        self.saved = {k: getattr(fp, k) for k in ("CFG", "CAL_STATE", "CAL_CLEAN", "TMP")}
+        self.saved = {k: getattr(fp, k) for k in ("CFG", "CAL_STATE", "CAL_CLEAN", "TMP", "STATE", "CAL_LOG")}
         fp.CFG = self.tmp
         fp.CAL_STATE = os.path.join(self.tmp, "calendar_state.json")
+        fp.STATE = os.path.join(self.tmp, "uploaded.json")
+        fp.CAL_LOG = os.path.join(self.tmp, "calendar_log.tsv")
         fp.CAL_CLEAN = os.path.join(self.tmp, "calendar_clean")
         fp.TMP = os.path.join(self.tmp, "tmp")
         src = os.path.join(self.tmp, "events.json")
@@ -416,20 +418,47 @@ class CarriedOnUploads(unittest.TestCase):
         for p in out2:
             self.assertEqual(Image.open(p).size, (3840, 2160))
 
-    def test_a_refresh_with_nothing_changed_does_not_touch_the_tv(self):
+    def test_with_nothing_to_redraw_the_job_shows_the_next_piece_and_logs_it(self):
         out, state = fp.calendar_uploads([self.piece(1), self.piece(2)], [{}, {}], self.cfg, keep=2)
         fp.calendar_commit(state)
-        called = []
-        saved_load, saved_locate = fp.load_config, fp.locate_frame
+        json.dump(["MY_1", "MY_2"], open(fp.STATE, "w"))
+
+        class Art:
+            shown, slideshow = [], []
+            def get_artmode(self): return "on"
+            def select_image(self, cid, show=True): Art.shown.append(cid)
+            def get_slideshow_status(self):
+                return {"value": "off" if Art.slideshow else "3", "category_id": "MY-C0002"}
+            def set_slideshow_status(self, duration=0, type=True, category=2): Art.slideshow.append(duration)
+
+        saved = fp.load_config, fp.locate_frame, fp.open_art, fp.calendar_plan
+        plan = fp.calendar_plan(self.cfg)
         fp.load_config = lambda: self.cfg
-        fp.locate_frame = lambda args: called.append("locate")
+        fp.locate_frame = lambda args: "10.0.0.2"
+        fp.open_art = lambda args, ip: Art()
+        fp.calendar_plan = lambda cfg: plan
         try:
-            plan = fp.calendar_plan(self.cfg)
-            if fp._cal_state()["sig"] == f"{plan['sig']}:0":     # same minute-ish: nothing to do
+            st = fp._cal_state(); st["sig"] = f"{plan['sig']}:0"; fp._cal_save(st)   # nothing new
+            for _ in range(3):
                 fp.calendar_refresh(type("A", (), {"force": False})())
-                self.assertEqual(called, [])
         finally:
-            fp.load_config, fp.locate_frame = saved_load, saved_locate
+            fp.load_config, fp.locate_frame, fp.open_art, fp.calendar_plan = saved
+        self.assertEqual(Art.shown, ["MY_2", "MY_1", "MY_2"])                # takes turns
+        self.assertEqual(Art.slideshow, [0])                                 # TV slideshow off, once
+        lines = open(fp.CAL_LOG).read().splitlines()
+        self.assertEqual([l.split("\t")[1] for l in lines], ["rotate"] * 3)
+
+    def test_an_unreachable_tv_is_logged_not_fatal(self):
+        out, state = fp.calendar_uploads([self.piece(1)], [{}], self.cfg, keep=1)
+        fp.calendar_commit(state)
+        saved = fp.load_config, fp.locate_frame
+        fp.load_config = lambda: self.cfg
+        fp.locate_frame = lambda args: None
+        try:
+            fp.calendar_refresh(type("A", (), {"force": False})())
+        finally:
+            fp.load_config, fp.locate_frame = saved
+        self.assertIn("\tunreachable\t", open(fp.CAL_LOG).read())
 
     def test_a_drawing_failure_uploads_the_art_plain_and_leaves_no_files(self):
         saved = fp.calendar_render

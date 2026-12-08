@@ -265,6 +265,8 @@ LAST_PIECES = []                            # meta of pieces prepped this run (f
 # The family calendar: clean (calendar-free) copies of the pieces on the TV, so the calendar
 # can be redrawn on them without fetching new art, and what was last drawn.
 CAL_STATE = os.path.join(CFG, "calendar_state.json")
+CAL_LOG = os.path.join(CFG, "calendar_log.tsv")      # one line per calendar job, for judging how
+                                                     # dependable the TV is (config calendar_log moves it)
 CAL_CLEAN = os.path.join(CFG, "calendar_clean")
 
 def history_navlist():
@@ -641,6 +643,8 @@ def _spawn_watcher(argv):
 def _maybe_watch(args, reason):
     """Handle a 'TV unreachable' outcome: hand off to a background watcher that retries
     when the TV wakes, or (if we ARE the watcher, or it's disabled/interactive) fail."""
+    if load_config().get("calendar_enabled") and not getattr(args, "_watching", False):
+        _cal_log("art change deferred", reason)
     if getattr(args, "_watching", False):
         raise _Unreachable(reason)                       # we're the watcher — keep polling
     if not getattr(args, "watch_on_fail", True) or getattr(args, "no_record", False) or getattr(args, "files", None):
@@ -2238,6 +2242,17 @@ def _cal_lock(wait=True):
         f.close()
         return None
 
+def _cal_log(event, detail="", started=None):
+    """Append one tab-separated line: when, what happened, how long it took, detail."""
+    try:
+        path = os.path.expanduser(load_config().get("calendar_log") or CAL_LOG)
+        took = f"{time.time() - started:.1f}s" if started else ""
+        with open(path, "a") as f:
+            f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\t{event}\t{took}\t"
+                    f"{' '.join(str(detail).split())[:200]}\n")
+    except Exception:
+        pass
+
 def _cal_state():
     try:
         st = json.load(open(CAL_STATE))
@@ -2359,9 +2374,15 @@ def calendar_refresh(args):
     lock = _cal_lock(wait=False)
     if lock is None:
         print("An art change is under way; the calendar waits for the next check.")
+        _cal_log("skip", "an art change is under way")
         return
+    started = time.time()
     try:
-        return _calendar_refresh(args)
+        event, detail = _calendar_refresh(args) or ("skip", "")
+        _cal_log(event, detail, started)
+    except Exception as e:
+        _cal_log("error", f"{type(e).__name__}: {e}", started)
+        raise
     finally:
         lock.close()
 
@@ -2369,28 +2390,32 @@ def _calendar_refresh(args):
     cfg = load_config()
     if not cfg.get("calendar_enabled"):
         print("The family calendar is off.")
-        return
+        return ("off", "")
     st = _cal_state()
     clean = [c for c in st.get("clean", []) if os.path.exists(c.get("file", ""))]
     if not clean:
         print("No pieces to draw on yet: the next art change adds the calendar.")
-        return
+        return ("skip", "no pieces yet")
     plan = calendar_plan(cfg)
     if not plan:
-        return
+        return ("skip", "no calendar plan (reading the calendars failed)")
     flip = _flip(plan, len(clean))
     sig = f"{plan['sig']}:{flip}"
-    if sig == st.get("sig") and not args.force:
-        print("Calendar unchanged.")
-        return
+    redraw = sig != st.get("sig") or args.force
     ip = locate_frame(args)
     if not ip:
         print("The Frame isn't answering (off or asleep); trying again next time.")
-        return
-    art = open_art(args, ip)
-    if not args.force and tv_in_use(art):
+        return ("unreachable", "not on the network")
+    try:
+        art = open_art(args, ip)
+        mode = str(art.get_artmode()).strip().lower()
+    except Exception as e:               # can't tell what's on screen: change nothing
+        return ("unreachable", f"art channel: {e}")
+    if mode != "on" and not args.force:
         print("The TV is being watched right now; trying again next time.")
-        return
+        return ("in use", f"art mode {mode}")
+    if not redraw:
+        return _calendar_rotate(art, st)
     paths = calendar_render(clean, plan, cfg, flip)
     ids = []
     for p in paths:
@@ -2410,18 +2435,35 @@ def _calendar_refresh(args):
         print("Not every piece went up; leaving the old ones and trying again next time.", file=sys.stderr)
         if ids:
             _delete_ids(art, ids)
-        return
+        return ("redraw failed", f"{len(ids)} of {len(paths)} uploaded")
     art.select_image(ids[0], show=True)
     prune_uploads(art, keep=ids, recent=len(ids))
-    if args.slideshow is not None:
-        ensure_slideshow(art, args.slideshow, shuffle=False)
-    _cal_save({"sig": sig, "layout": plan["layout"], "clean": clean})
+    ensure_slideshow(art, 0)              # the job changes the picture itself (see _calendar_rotate)
+    _cal_save({"sig": sig, "layout": plan["layout"], "clean": clean, "shown": 0})
     json.dump(ids, open(STATE, "w"))
     try:
         shutil.copy(paths[0], CURRENT_IMG)
     except Exception:
         pass
     print(f"Calendar redrawn ({plan['layout']}) on {len(ids)} piece(s).")
+    return ("redraw", f"{plan['layout']} on {len(ids)} pieces")
+
+def _calendar_rotate(art, st):
+    """Show the next of the kept pieces. While the calendar is on, this job changes the
+    picture instead of the TV's own slideshow, because the TV's slideshow pops a "date
+    uploaded" badge on every change (2022 Frame firmware, no setting to turn it off)."""
+    try:
+        ids = json.load(open(STATE))
+    except Exception:
+        ids = []
+    if not ids:
+        return ("skip", "no pieces on the TV")
+    n = (int(st.get("shown", 0)) + 1) % len(ids)
+    _cal_save(dict(st, shown=n))          # saved first, so a piece the TV refuses is skipped next time
+    art.select_image(ids[n], show=True)
+    ensure_slideshow(art, 0)
+    print(f"Showing piece {n + 1} of {len(ids)}.")
+    return ("rotate", f"piece {n + 1} of {len(ids)}")
 
 def calendar_check(args):
     """--calendar-check: run by hand on the Mac to build the Frame Calendar reader app, let
@@ -2605,11 +2647,14 @@ def run(args):
     # out-of-date calendar and always go, --no-replace or not.
     if args.replace or cal_state:
         prune_uploads(art, keep=ids, recent=len(ids) if cal_state else args.keep)
+    if cal_state:                         # still under the calendar lock, so a refresh can't
+        ensure_slideshow(art, 0)          # rotate in between: the job changes the picture now
+        _cal_save(dict(_cal_state(), shown=0))
+        _cal_log("art change", f"{len(ids)} pieces uploaded")
+    elif args.slideshow is not None:
+        ensure_slideshow(art, args.slideshow)
     if cal_lock:
         cal_lock.close()
-
-    if args.slideshow is not None:
-        ensure_slideshow(art, args.slideshow, shuffle=not cal_state)
 
     with open(HEARTBEAT, "w") as f:
         f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}  ip={ip}  uploaded={len(ids)}  replace={args.replace}\n")

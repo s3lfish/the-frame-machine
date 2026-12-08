@@ -41,7 +41,8 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
 - **Family calendar** (`family_calendar.py`, panel card, `--calendar-check/-preview/-refresh/-list`).
   Today in detail in the morning, then the week and a month grid alternating across the
   pieces the TV's slideshow cycles, then art only. Every event shows; the pictures grow or
-  tighten to fit. Events come from the Mac's Calendar
+  tighten to fit. While it's on, the 15-minute job changes the picture itself (the TV's own slideshow
+  shows a "date uploaded" badge on every change) and logs every run to calendar_log.tsv. Events come from the Mac's Calendar
   app (EventKit) or a JSON file; plain rules decide what shows (per-calendar off / full /
   one line a day, keep-off words, duplicates merged, names in titles pick colours); Claude
   optionally shortens titles into labels, cached per title. With the calendar on, every
