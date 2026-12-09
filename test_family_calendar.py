@@ -546,6 +546,47 @@ class CarriedOnUploads(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(fp.CAL_CLEAN)), before_clean)
         self.assertIn("\tart change failed\t", open(fp.CAL_LOG).read())
 
+    def test_stay_on_hours(self):
+        at = lambda h, m=0: dt.datetime(2026, 12, 9, h, m)
+        self.assertTrue(fp._in_window("06:00", "20:30", at(14)))
+        self.assertFalse(fp._in_window("06:00", "20:30", at(20, 30)))
+        self.assertTrue(fp._in_window("21:00", "06:00", at(2)))            # past midnight
+        self.assertFalse(fp._in_window(None, None, at(14)))                # not set: never
+
+    def _stay_on(self, port):
+        """Patch the knock, the wake packet and the sleeps; returns the list of wakes sent."""
+        sent = []
+        saved = fp._port_open, fp.wake, fp.send_magic_packet, fp.time.sleep, fp.STAY_ON
+        fp.STAY_ON = os.path.join(self.tmp, "stay_on.json")
+        fp._port_open = lambda *a, **k: port()
+        fp.wake = lambda mac: sent.append(mac)
+        fp.send_magic_packet = lambda *a, **k: None
+        fp.time.sleep = lambda s: None
+        def undo():
+            fp._port_open, fp.wake, fp.send_magic_packet, fp.time.sleep, fp.STAY_ON = saved
+        self.addCleanup(undo)
+        return sent
+
+    def test_a_tv_that_goes_off_after_a_picture_change_is_woken_once(self):
+        answers = iter([False, False, True])                               # off, still off, back
+        sent = self._stay_on(lambda: next(answers, True))
+        day = dict(self.cfg, stay_on_from="00:00", stay_on_until="23:59")
+        self.assertTrue(fp.stay_on_arm(day))
+        self.assertTrue(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))
+        self.assertEqual(sent, ["00:00:00:00:00:00"])
+        self.assertIn("\trewake\t", open(fp.CAL_LOG).read())
+        self.assertIsNone(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))   # disarmed: no loop
+
+    def test_outside_the_hours_or_left_on_nothing_is_sent(self):
+        sent = self._stay_on(lambda: False)
+        self.assertFalse(fp.stay_on_arm(dict(self.cfg)))                    # no hours set
+        self.assertIsNone(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))
+        self.assertEqual(sent, [])
+        fp._port_open = lambda *a, **k: True                                # armed, but it stays on
+        fp.stay_on_arm(dict(self.cfg, stay_on_from="00:00", stay_on_until="23:59"))
+        self.assertIsNone(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00", linger=0))
+        self.assertEqual(sent, [])
+
     def test_a_refresh_waits_its_turn_while_an_art_change_holds_the_lock(self):
         held = fp._cal_lock(wait=True)
         try:

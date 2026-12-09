@@ -267,6 +267,8 @@ LAST_PIECES = []                            # meta of pieces prepped this run (f
 CAL_STATE = os.path.join(CFG, "calendar_state.json")
 CAL_TICK = os.path.join(CFG, "calendar_tick.json")  # when the last full check ran, and whether the TV was up
 CAL_EVERY_SEC = 15 * 60                              # a full check (redraw or next picture) this often
+STAY_ON = os.path.join(CFG, "stay_on.json")          # armed by a picture change: wake the TV if it then switches off
+STAY_ON_SEC = 5 * 60                                 # ...within this long (it goes about 90 s after the change)
 CAL_LOG = os.path.join(CFG, "calendar_log.tsv")      # one line per calendar job, for judging how
                                                      # dependable the TV is (config calendar_log moves it)
 CAL_CLEAN = os.path.join(CFG, "calendar_clean")
@@ -2394,6 +2396,85 @@ def calendar_commit(state):
     except Exception:
         pass
 
+# ---------- staying on in the daytime ----------
+# Measured 2026-12-09 on a 2022 Frame (QA43LS03B) with Night Mode on: about 90 seconds after
+# select_image(show=True) the TV switches itself off whenever it judges the room dark, which in
+# some rooms is all day with the lights off. Left alone it stays on; uploads, reads and
+# show=False don't set it off; and a Wake-on-LAN packet brings it back to Art Mode, on the new
+# picture, in about 5 seconds, where it stays. So inside the hours config gives as
+# stay_on_from..stay_on_until, a picture change arms a short watch and the every-minute knock
+# wakes the TV if it goes off. Outside those hours nothing is armed, so it still goes off at night.
+def _in_window(start, end, now=None):
+    """True if the time now is within start..end ("HH:MM"; may run past midnight)."""
+    try:
+        a, b = (datetime.time(*map(int, str(t).split(":")[:2])) for t in (start, end))
+    except Exception:
+        return False
+    t = (now or datetime.datetime.now()).time()
+    return a <= t < b if a <= b else (t >= a or t < b)
+
+def stay_on_arm(cfg=None, now=None):
+    """Call after showing a picture: arm the watch if we're inside the stay-on hours."""
+    cfg = load_config() if cfg is None else cfg
+    if not _in_window(cfg.get("stay_on_from"), cfg.get("stay_on_until"), now):
+        return False
+    try:
+        os.makedirs(CFG, exist_ok=True)
+        with open(STAY_ON, "w") as f:
+            json.dump({"until": time.time() + STAY_ON_SEC}, f)
+        return True
+    except OSError:
+        return False
+
+def _stay_on_disarm():
+    try:
+        os.remove(STAY_ON)
+    except OSError:
+        pass
+
+def stay_on_watch(ip, mac, linger=50, patience=60):
+    """If a picture change armed the watch: keep knocking for up to `linger` seconds and, if the
+    TV goes off, wake it straight back. None = nothing to do (not armed, or it stayed on);
+    True = it went off and is back; False = it went off and wouldn't wake."""
+    try:
+        until = float(json.load(open(STAY_ON)).get("until", 0))
+    except Exception:
+        return None
+    if time.time() >= until:
+        _stay_on_disarm()
+        return None
+    end = min(until, time.time() + linger)
+    while True:
+        if not _port_open(ip, timeout=2):
+            time.sleep(2)
+            if not _port_open(ip, timeout=2):      # twice, so one dropped knock isn't "off"
+                break
+        if time.time() >= end:
+            return None
+        time.sleep(3)
+    _stay_on_disarm()                              # one wake per picture change, never a loop
+    if not (mac and send_magic_packet):
+        _cal_log("rewake failed", "no MAC or no wakeonlan module")
+        return False
+    off = time.time()
+    while time.time() - off < patience:
+        wake(mac)
+        try:
+            send_magic_packet(mac, ip_address=".".join(ip.split(".")[:3] + ["255"]))
+        except Exception:
+            pass
+        time.sleep(3)
+        if _port_open(ip, timeout=2):
+            _cal_log("rewake", f"the TV switched off after a picture change; back on in {time.time() - off:.0f}s")
+            return True
+    _cal_log("rewake failed", f"no answer to Wake-on-LAN in {patience}s")
+    return False
+
+def show_piece(art, cid):
+    """Put `cid` on the screen, and arm the stay-on watch (see above)."""
+    art.select_image(cid, show=True)
+    stay_on_arm()
+
 _seen_ip = None                                       # set by _calendar_refresh once it finds the TV
 
 
@@ -2401,7 +2482,8 @@ def calendar_refresh(args):
     """--calendar-refresh (run every minute): a cheap knock on the TV's art port. The full
     check (redraw when what it should show has changed, otherwise the next picture) runs every
     15 minutes, and straight away when the TV wakes up, so a TV that slept through the night
-    doesn't show yesterday for long. Never wakes the TV and never interrupts someone watching."""
+    doesn't show yesterday for long. Never interrupts someone watching, and wakes the TV only
+    when it switched off straight after one of our own picture changes (see stay_on_watch)."""
     try:
         tick = json.load(open(CAL_TICK))
     except Exception:
@@ -2410,6 +2492,10 @@ def calendar_refresh(args):
     due = args.force or now - tick.get("last_job", 0) >= CAL_EVERY_SEC - 30
     ip = tick.get("ip")
     if ip and not args.force:
+        back = stay_on_watch(ip, getattr(args, "mac", None))
+        if back:                             # it went off after our picture change and is on again:
+            tick["up"] = True                # not a wake-up, so no extra picture change
+            _save_tick(tick)
         up, was_up = _port_open(ip, 8002, timeout=2), tick.get("up", True)
         if up != was_up:
             _cal_log("awake" if up else "asleep", "art port open" if up else "art port closed")
@@ -2507,7 +2593,7 @@ def _calendar_refresh(args):
         if ids:
             _delete_ids(art, ids)
         return ("redraw failed", f"{len(ids)} of {len(paths)} uploaded")
-    art.select_image(ids[0], show=True)
+    show_piece(art, ids[0])
     prune_uploads(art, keep=ids, recent=len(ids))
     ensure_slideshow(art, 0)              # the job changes the picture itself (see _calendar_rotate)
     _cal_save({"sig": sig, "layout": plan["layout"], "clean": clean, "shown": 0})
@@ -2531,7 +2617,7 @@ def _calendar_rotate(art, st):
         return ("skip", "no pieces on the TV")
     n = (int(st.get("shown", 0)) + 1) % len(ids)
     _cal_save(dict(st, shown=n))          # saved first, so a piece the TV refuses is skipped next time
-    art.select_image(ids[n], show=True)
+    show_piece(art, ids[n])
     ensure_slideshow(art, 0)
     print(f"Showing piece {n + 1} of {len(ids)}.")
     return ("rotate", f"piece {n + 1} of {len(ids)}")
@@ -2716,7 +2802,7 @@ def run(args):
     if ids and not args.no_select:
         if getattr(args, "art_mode", False):
             ensure_art_mode(art)
-        art.select_image(ids[0], show=True)
+        show_piece(art, ids[0])
         print(f"Displaying {ids[0]}")
 
     calendar_commit(cal_state)
