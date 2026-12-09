@@ -600,6 +600,20 @@ def tv_in_use(art):
     except Exception:
         return False                                     # can't tell — don't block the push
 
+def ensure_art_mode(art):
+    """--art-mode (only the panel's Change-now button): if the TV is on but showing TV or an
+    input, switch it to Art Mode so the new piece is seen. A TV that's off or asleep can't be
+    reached at all, so this never turns one on. Never fails the push. True if it switched."""
+    try:
+        if str(art.get_artmode()).strip().lower() == "on":
+            return False
+        art.set_artmode("on")
+        print("Switched the TV to Art Mode.")
+        return True
+    except Exception as e:
+        print(f"  ! couldn't switch to Art Mode: {str(e)[:100]}", file=sys.stderr)
+        return False
+
 def _pid_is_watcher(pid):
     """True if `pid` really is one of our watchers. A pid file outlives a SIGKILLed watcher, so
     without this a recycled pid wedges every later run into 'a watcher is already waiting' —
@@ -2700,6 +2714,8 @@ def run(args):
     record_shown([LAST_PIECES[n].get("id") for n in sent if n < len(LAST_PIECES)])
 
     if ids and not args.no_select:
+        if getattr(args, "art_mode", False):
+            ensure_art_mode(art)
         art.select_image(ids[0], show=True)
         print(f"Displaying {ids[0]}")
 
@@ -2831,6 +2847,9 @@ def main():
     ap.add_argument("--preview", default=None, metavar="PATH",
                     help="render one image to PATH and exit — does not touch the TV")
     ap.add_argument("--force", action="store_true", help="change the art even if pinned")
+    ap.add_argument("--art-mode", action="store_true",
+                    help="switch a TV that's on but showing TV or an input to Art Mode before showing "
+                         "the new piece (the panel's Change-now uses this; it can't wake a TV that's off)")
     ap.add_argument("--no-record", action="store_true",
                     help="display without adding to history (used when browsing back/forward)")
     ap.add_argument("--mat", choices=MAT_COLORS, default=cfg["mat"])

@@ -1708,6 +1708,35 @@ class TestEnsureSlideshow(unittest.TestCase):
         self.assertEqual(art.batches, [])
 
 
+class TestEnsureArtMode(unittest.TestCase):
+    """--art-mode: the panel's Change-now switches a TV showing TV or an input to Art Mode."""
+
+    class Art:
+        def __init__(self, mode, fail=False):
+            self.mode, self.fail, self.calls = mode, fail, []
+        def get_artmode(self):
+            if self.fail:
+                raise OSError(60, "Operation timed out")
+            return self.mode
+        def set_artmode(self, mode):
+            self.calls.append(mode)
+
+    def test_already_in_art_mode_sends_nothing(self):
+        art = self.Art("on")
+        self.assertFalse(fp.ensure_art_mode(art))
+        self.assertEqual(art.calls, [])
+
+    def test_showing_tv_is_switched_to_art_mode(self):
+        art = self.Art("off")
+        self.assertTrue(fp.ensure_art_mode(art))
+        self.assertEqual(art.calls, ["on"])
+
+    def test_a_tv_that_does_not_answer_does_not_fail_the_push(self):
+        art = self.Art("off", fail=True)
+        self.assertFalse(fp.ensure_art_mode(art))
+        self.assertEqual(art.calls, [])
+
+
 class TestDoWipe(TempState):
     """The --wipe entry point: what it prints, and what local state it may touch."""
 
@@ -2042,6 +2071,23 @@ class TestPanelRoutes(TempState):
             self.assertEqual(fp._load_list(fp.BLOCKLIST), [])
         finally:
             app.run_push = real
+
+    def test_only_change_now_asks_for_art_mode(self):
+        """Change-now is you asking for art now; a replacement after a ban isn't."""
+        fp.write_status(True, "Displayed X", {"id": "met:1", "title": "X"})
+        calls = []
+
+        class Done:
+            returncode, stdout, stderr = 0, "", ""
+        real = app.run_push
+        app.run_push = lambda extra, t, w: (calls.append(extra), (Done(), None))[1]
+        try:
+            self.client.post("/change-now", json={})
+            self.client.post("/ban")
+        finally:
+            app.run_push = real
+        self.assertIn("--art-mode", calls[0])
+        self.assertNotIn("--art-mode", calls[1])
 
     def test_ban_records_the_piece_and_asks_for_a_replacement(self):
         fp.write_status(True, "Displayed X", {"id": "met:1", "title": "X"})

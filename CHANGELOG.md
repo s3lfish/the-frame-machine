@@ -38,6 +38,10 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   are. (2026-11-09)
 
 ### Added
+- **Change-now switches the TV to Art Mode.** If the TV is on but showing TV or an input,
+  the panel's *Change the art now* button (new `--art-mode` flag) switches it to Art Mode
+  before showing the new piece. Automatic runs and back/forward never do, so nobody watching
+  a show gets switched away from it; a TV that's off can't be reached either way. (2026-12-09)
 - **Family calendar** (`family_calendar.py`, panel card, `--calendar-check/-preview/-refresh/-list`).
   Today in detail in the morning, then the week and a two-week grid (past days crossed off) alternating across the
   pieces the TV's slideshow cycles, then art only. Every event shows; the pictures grow or

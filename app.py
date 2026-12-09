@@ -414,7 +414,9 @@ def preview_jpg():
 @app.route("/change-now", methods=["POST"])
 def change_now():
     cfg = {**fp.load_config(), **_take_unsplash_key(request.get_json(force=True))}
-    r, err = run_push(["--force"] + flags_from(cfg), 300, "Changing the art")
+    # Only this button switches the TV to Art Mode: you asked for new art now. Automatic runs
+    # and back/forward never do, so nobody watching a show gets switched away from it.
+    r, err = run_push(["--force", "--art-mode"] + flags_from(cfg), 300, "Changing the art")
     if err:
         return jsonify(ok=False, message=err)
     tail = (r.stdout or "").strip().splitlines()[-3:]
