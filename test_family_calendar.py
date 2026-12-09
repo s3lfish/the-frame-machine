@@ -552,6 +552,29 @@ class CarriedOnUploads(unittest.TestCase):
         self.assertFalse(fp._in_window("06:00", "20:30", at(20, 30)))
         self.assertTrue(fp._in_window("21:00", "06:00", at(2)))            # past midnight
         self.assertFalse(fp._in_window(None, None, at(14)))                # not set: never
+        self.assertFalse(fp._in_window("06:00", "teatime", at(14)))        # unreadable: never
+
+    def test_stay_on_hours_can_follow_the_sun(self):
+        utc = dt.timezone.utc
+        spot = {"latitude": 0.0, "longitude": 0.0}                         # equator, Greenwich meridian
+        day = dt.date(2026, 3, 20)                                         # equinox: about 06:04 and 18:10 UTC
+        near = lambda when, h, m: abs((when - dt.datetime(2026, 3, 20, h, m, tzinfo=utc)).total_seconds()) < 600
+        self.assertTrue(near(fp._sun_time(day, 0.0, 0.0), 18, 10))
+        self.assertTrue(near(fp._sun_time(day, 0.0, 0.0, rising=True), 6, 4))
+        self.assertIsNone(fp._sun_time(dt.date(2026, 6, 21), 80.0, 0.0))   # midnight sun: no sunset
+        noon = dt.datetime(2026, 3, 20, 12)
+        sunset = fp._sun_time(day, 0.0, 0.0).astimezone()
+        later = fp._clock_time("sunset+60", noon, spot)
+        self.assertEqual(later, (sunset + dt.timedelta(minutes=60)).time())
+        self.assertEqual(fp._clock_time("Sunrise - 30", noon, spot),
+                         (fp._sun_time(day, 0.0, 0.0, rising=True).astimezone() - dt.timedelta(minutes=30)).time())
+        before = dt.datetime.combine(day, later) - dt.timedelta(minutes=5)
+        after = dt.datetime.combine(day, later) + dt.timedelta(minutes=5)
+        if before.date() == after.date() == day:                           # (skip where that straddles midnight)
+            early = (dt.datetime.combine(day, later) - dt.timedelta(hours=6)).strftime("%H:%M")
+            if early < later.strftime("%H:%M"):
+                self.assertTrue(fp._in_window(early, "sunset+60", before, spot))
+                self.assertFalse(fp._in_window(early, "sunset+60", after, spot))
 
     def _stay_on(self, port):
         """Patch the knock, the wake packet and the sleeps; returns the list of wakes sent."""
@@ -568,12 +591,16 @@ class CarriedOnUploads(unittest.TestCase):
         return sent
 
     def test_a_tv_that_goes_off_after_a_picture_change_is_woken_once(self):
-        answers = iter([False, False, True])                               # off, still off, back
+        answers = iter([False, False, False, True])                        # off, still off, settled, back
         sent = self._stay_on(lambda: next(answers, True))
+        slept = []
+        fp.time.sleep = slept.append
         day = dict(self.cfg, stay_on_from="00:00", stay_on_until="23:59")
         self.assertTrue(fp.stay_on_arm(day))
         self.assertTrue(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))
         self.assertEqual(sent, ["00:00:00:00:00:00"])
+        self.assertIn(fp.STAY_ON_SETTLE, slept)                            # it let the TV finish going off
+        self.assertLess(slept.index(fp.STAY_ON_SETTLE), len(slept) - 1)    # ...before the wake, not after
         self.assertIn("\trewake\t", open(fp.CAL_LOG).read())
         self.assertIsNone(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))   # disarmed: no loop
 
@@ -585,6 +612,11 @@ class CarriedOnUploads(unittest.TestCase):
         fp._port_open = lambda *a, **k: True                                # armed, but it stays on
         fp.stay_on_arm(dict(self.cfg, stay_on_from="00:00", stay_on_until="23:59"))
         self.assertIsNone(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00", linger=0))
+        self.assertEqual(sent, [])
+        answers = iter([False, False, True])                                # off, but back by itself
+        fp._port_open = lambda *a, **k: next(answers, True)                 # while we let it settle
+        fp.stay_on_arm(dict(self.cfg, stay_on_from="00:00", stay_on_until="23:59"))
+        self.assertIsNone(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))
         self.assertEqual(sent, [])
 
     def test_a_refresh_waits_its_turn_while_an_art_change_holds_the_lock(self):

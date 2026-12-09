@@ -38,12 +38,16 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   are. (2026-11-09)
 
 ### Added
-- **Stay on in the daytime** (`stay_on_from` / `stay_on_until` in config.json, "HH:MM").
+- **Stay on in the daytime** (`stay_on_from` / `stay_on_until` in config.json).
   A 2022 Frame with Night Mode on can switch itself off about 90 seconds after a new picture
   is shown, whenever it judges the room dark, which in some rooms is all day. Inside these
-  hours the every-minute knock now wakes the TV straight back with Wake-on-LAN (about 10
-  seconds of black, logged as `rewake`); outside them nothing changes, so the TV still goes
-  off at night. Off unless both times are set. (2026-12-09)
+  hours the every-minute knock now wakes the TV with Wake-on-LAN (logged as `rewake`);
+  outside them nothing changes, so the TV still goes off at night. Off unless both times
+  are set. Each is "HH:MM", or follows the sun: `"sunset+60"` is an hour after sunset,
+  `"sunrise-30"` half an hour before sunrise (for `latitude` / `longitude`, else the
+  machine's rough location). The wake waits a minute for the TV to finish switching off:
+  woken sooner, a TV came back with Art Mode frozen and stayed on all evening.
+  (2026-12-09)
 - **Change-now switches the TV to Art Mode.** If the TV is on but showing TV or an input,
   the panel's *Change the art now* button (new `--art-mode` flag) switches it to Art Mode
   before showing the new piece. Automatic runs and back/forward never do, so nobody watching

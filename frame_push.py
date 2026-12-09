@@ -2404,11 +2404,54 @@ def calendar_commit(state):
 # picture, in about 5 seconds, where it stays. So inside the hours config gives as
 # stay_on_from..stay_on_until, a picture change arms a short watch and the every-minute knock
 # wakes the TV if it goes off. Outside those hours nothing is armed, so it still goes off at night.
-def _in_window(start, end, now=None):
-    """True if the time now is within start..end ("HH:MM"; may run past midnight)."""
+#
+# The wake waits STAY_ON_SETTLE seconds first. The same afternoon a packet sent 5 seconds after
+# the TV went off brought the screen back with its Art Mode service dead (the art channel never
+# answered again, and with it went Night Mode: the TV stayed on all evening until it was switched
+# off by hand). Every wake from a TV that had been off for a minute or more came back healthy.
+STAY_ON_SETTLE = 60
+
+def _sun_time(day, latitude, longitude, rising=False):
+    """Sunrise or sunset on `day` at a place, as an aware UTC datetime (to a few minutes);
+    None where the sun doesn't rise or set that day."""
+    rad, deg = math.radians, math.degrees
+    noon = datetime.datetime(day.year, day.month, day.day, 12, tzinfo=datetime.timezone.utc)
+    n = (noon.timestamp() / 86400 + 2440587.5) - 2451545.0     # whole days since J2000, at 12:00 UTC
+    j = n - longitude / 360                                     # about solar noon at this longitude
+    m = (357.5291 + 0.98560028 * j) % 360
+    c = 1.9148 * math.sin(rad(m)) + 0.02 * math.sin(rad(2 * m)) + 0.0003 * math.sin(rad(3 * m))
+    lam = (m + c + 180 + 102.9372) % 360
+    transit = 2451545.0 + j + 0.0053 * math.sin(rad(m)) - 0.0069 * math.sin(rad(2 * lam))
+    dec = math.asin(math.sin(rad(lam)) * math.sin(rad(23.4397)))
+    cos_w = (math.sin(rad(-0.833)) - math.sin(rad(latitude)) * math.sin(dec)) / (math.cos(rad(latitude)) * math.cos(dec))
+    if not -1 <= cos_w <= 1:
+        return None
+    jd = transit + (-1 if rising else 1) * deg(math.acos(cos_w)) / 360
+    return datetime.datetime.fromtimestamp((jd - 2440587.5) * 86400, datetime.timezone.utc)
+
+def _clock_time(spec, now=None, cfg=None):
+    """The time of day a setting means: "HH:MM", or "sunset" / "sunrise" with optional minutes
+    ("sunset+60" is an hour after sunset), worked out for config's latitude/longitude (else the
+    machine's rough location). None if it can't be read."""
+    text = str(spec or "").strip().lower()
+    sun = re.fullmatch(r"(sunset|sunrise)\s*(?:([+-])\s*(\d+))?", text)
     try:
-        a, b = (datetime.time(*map(int, str(t).split(":")[:2])) for t in (start, end))
+        if not sun:
+            return datetime.time(*map(int, text.split(":")[:2]))
+        cfg = load_config() if cfg is None else cfg
+        lat, lon = cfg.get("latitude"), cfg.get("longitude")
+        if lat is None or lon is None:
+            lat, lon = _geolocate()
+        when = _sun_time((now or datetime.datetime.now()).date(), float(lat), float(lon), sun.group(1) == "sunrise")
+        shift = int(sun.group(3) or 0) * (-1 if sun.group(2) == "-" else 1)
+        return (when.astimezone() + datetime.timedelta(minutes=shift)).time()
     except Exception:
+        return None
+
+def _in_window(start, end, now=None, cfg=None):
+    """True if the time now is within start..end (see _clock_time; may run past midnight)."""
+    a, b = _clock_time(start, now, cfg), _clock_time(end, now, cfg)
+    if a is None or b is None:
         return False
     t = (now or datetime.datetime.now()).time()
     return a <= t < b if a <= b else (t >= a or t < b)
@@ -2416,7 +2459,7 @@ def _in_window(start, end, now=None):
 def stay_on_arm(cfg=None, now=None):
     """Call after showing a picture: arm the watch if we're inside the stay-on hours."""
     cfg = load_config() if cfg is None else cfg
-    if not _in_window(cfg.get("stay_on_from"), cfg.get("stay_on_until"), now):
+    if not _in_window(cfg.get("stay_on_from"), cfg.get("stay_on_until"), now, cfg):
         return False
     try:
         os.makedirs(CFG, exist_ok=True)
@@ -2432,10 +2475,10 @@ def _stay_on_disarm():
     except OSError:
         pass
 
-def stay_on_watch(ip, mac, linger=50, patience=60):
+def stay_on_watch(ip, mac, linger=50, patience=60, settle=STAY_ON_SETTLE):
     """If a picture change armed the watch: keep knocking for up to `linger` seconds and, if the
-    TV goes off, wake it straight back. None = nothing to do (not armed, or it stayed on);
-    True = it went off and is back; False = it went off and wouldn't wake."""
+    TV goes off, let it finish switching off (`settle` seconds) and wake it. None = nothing to
+    do (not armed, or it stayed on); True = it went off and is back; False = it wouldn't wake."""
     try:
         until = float(json.load(open(STAY_ON)).get("until", 0))
     except Exception:
@@ -2457,7 +2500,11 @@ def stay_on_watch(ip, mac, linger=50, patience=60):
         _cal_log("rewake failed", "no MAC or no wakeonlan module")
         return False
     off = time.time()
-    while time.time() - off < patience:
+    time.sleep(settle)                             # a wake sent mid-switch-off can freeze Art Mode
+    if _port_open(ip, timeout=2):                  # someone or something else already has it back
+        return None
+    woke = time.time()
+    while time.time() - woke < patience:
         wake(mac)
         try:
             send_magic_packet(mac, ip_address=".".join(ip.split(".")[:3] + ["255"]))
@@ -2465,7 +2512,7 @@ def stay_on_watch(ip, mac, linger=50, patience=60):
             pass
         time.sleep(3)
         if _port_open(ip, timeout=2):
-            _cal_log("rewake", f"the TV switched off after a picture change; back on in {time.time() - off:.0f}s")
+            _cal_log("rewake", f"the TV switched off after a picture change; back on after {time.time() - off:.0f}s")
             return True
     _cal_log("rewake failed", f"no answer to Wake-on-LAN in {patience}s")
     return False
