@@ -536,6 +536,10 @@ def resolve_frame_ip(preferred, mac):
     return candidates[0] if candidates else None
 
 # ---------- wake + art-channel readiness ----------
+def _no_token(text):
+    """The TV echoes each client's pairing token in its channel events; keep it out of logs."""
+    return re.sub(r"(['\"]token['\"]\s*:\s*)['\"][^'\"]*['\"]", r"\1'...'", str(text))
+
 def wake(mac):
     if send_magic_packet:
         try:
@@ -561,8 +565,8 @@ def ensure_art_ready(art, mac, wait, retries):
                 except Exception as e:
                     last = e
                     break
-        print(f"  art channel not ready ({i}/{retries}): {last}", file=sys.stderr)
-    raise RuntimeError(f"Frame art channel unresponsive after {retries} wake attempts ({last}). "
+        print(f"  art channel not ready ({i}/{retries}): {_no_token(last)}", file=sys.stderr)
+    raise RuntimeError(f"Frame art channel unresponsive after {retries} wake attempts ({_no_token(last)}). "
                        "Enable 'Power On with Mobile' / Wake-on-LAN on the TV, or run when it's awake.")
 
 # ---------- auto-watch: when the TV is asleep, retry the push once it wakes ----------
@@ -2299,7 +2303,7 @@ def _cal_log(event, detail="", started=None):
         took = f"{time.time() - started:.1f}s" if started else ""
         with open(path, "a") as f:
             f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')}\t{event}\t{took}\t"
-                    f"{' '.join(str(detail).split())[:200]}\n")
+                    f"{' '.join(_no_token(detail).split())[:200]}\n")
     except Exception:
         pass
 

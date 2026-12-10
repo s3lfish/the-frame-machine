@@ -1784,6 +1784,16 @@ class TestArtModeAfterWake(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class TestNoTokenInLogs(unittest.TestCase):
+    def test_a_pairing_token_echoed_by_the_tv_is_masked(self):
+        seen = "{'data': {'attributes': {'name': 'abc', 'token': '12345678'}, 'isHost': False}}"
+        out = fp._no_token(seen)
+        self.assertNotIn("12345678", out)
+        self.assertIn("'name': 'abc'", out)
+        self.assertEqual(fp._no_token('{"token": "12345678"}').count("12345678"), 0)
+        self.assertEqual(fp._no_token("nothing secret"), "nothing secret")
+
+
 class TestDoWipe(TempState):
     """The --wipe entry point: what it prints, and what local state it may touch."""
 
