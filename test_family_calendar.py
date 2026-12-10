@@ -580,6 +580,10 @@ class CarriedOnUploads(unittest.TestCase):
         """Patch the knock, the wake packet and the sleeps; returns the list of wakes sent."""
         sent = []
         saved = fp._port_open, fp.wake, fp.send_magic_packet, fp.time.sleep, fp.STAY_ON
+        after, off = fp.art_mode_after_wake, fp.STAY_ON_OFF
+        fp.art_mode_after_wake = lambda ip: ""
+        fp.STAY_ON_OFF = os.path.join(self.tmp, "stay_on_off.json")
+        self.addCleanup(lambda: (setattr(fp, "art_mode_after_wake", after), setattr(fp, "STAY_ON_OFF", off)))
         fp.STAY_ON = os.path.join(self.tmp, "stay_on.json")
         fp._port_open = lambda *a, **k: port()
         fp.wake = lambda mac: sent.append(mac)
@@ -603,6 +607,18 @@ class CarriedOnUploads(unittest.TestCase):
         self.assertLess(slept.index(fp.STAY_ON_SETTLE), len(slept) - 1)    # ...before the wake, not after
         self.assertIn("\trewake\t", open(fp.CAL_LOG).read())
         self.assertIsNone(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))   # disarmed: no loop
+
+    def test_a_wake_that_leaves_the_art_channel_silent_is_the_last(self):
+        answers = iter([False, False, False, True])
+        sent = self._stay_on(lambda: next(answers, True))
+        fp.art_mode_after_wake = lambda ip: "; the art channel isn't answering"
+        day = dict(self.cfg, stay_on_from="00:00", stay_on_until="23:59")
+        self.assertTrue(fp.stay_on_arm(day))
+        self.assertTrue(fp.stay_on_watch("10.0.0.2", "00:00:00:00:00:00"))
+        self.assertIn("\trewake disabled\t", open(fp.CAL_LOG).read())
+        self.assertFalse(fp.stay_on_arm(day))                               # no more wakes...
+        os.remove(fp.STAY_ON_OFF)
+        self.assertTrue(fp.stay_on_arm(day))                                # ...until the file is deleted
 
     def test_outside_the_hours_or_left_on_nothing_is_sent(self):
         sent = self._stay_on(lambda: False)

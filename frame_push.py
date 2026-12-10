@@ -616,6 +616,38 @@ def ensure_art_mode(art):
         print(f"  ! couldn't switch to Art Mode: {str(e)[:100]}", file=sys.stderr)
         return False
 
+TOKEN = os.path.join(CFG, "token.txt")           # the TV's remote-control pairing, if it has one
+
+def art_mode_after_wake(ip, token_file=None, tries=4, gap=5):
+    """After WE woke the TV: check it came up in Art Mode, and if the art channel says it is
+    showing TV instead (Wake-on-LAN can do that), ask for Art Mode. Returns a few words for the
+    log ("" = it was in Art Mode). A channel that doesn't answer is reported and left alone: a
+    silent channel has been seen with Art Mode on the screen, so it is no reason to press power.
+    Only call this straight after our own wake: at any other time a TV out of Art Mode is being
+    watched."""
+    from samsungtvws import SamsungTVWS
+    def mode():
+        for i in range(tries):
+            try:
+                art = SamsungTVWS(host=ip, port=8002, token_file=token_file or TOKEN, timeout=8).art()
+                return art, str(art.get_artmode()).strip().lower()
+            except Exception:
+                if i < tries - 1:
+                    time.sleep(gap)
+        return None, None
+    art, was = mode()
+    if was == "on":
+        return ""
+    if was is None:
+        return "; the art channel isn't answering"
+    try:
+        art.set_artmode("on")
+    except Exception as e:
+        return f"; it came up showing TV and wouldn't switch ({str(e)[:60]})"
+    time.sleep(gap)
+    return ("; it came up showing TV, switched to Art Mode" if mode()[1] == "on"
+            else "; it came up showing TV and is still not in Art Mode")
+
 def _pid_is_watcher(pid):
     """True if `pid` really is one of our watchers. A pid file outlives a SIGKILLed watcher, so
     without this a recycled pid wedges every later run into 'a watcher is already waiting' —
@@ -2410,6 +2442,9 @@ def calendar_commit(state):
 # answered again, and with it went Night Mode: the TV stayed on all evening until it was switched
 # off by hand). Every wake from a TV that had been off for a minute or more came back healthy.
 STAY_ON_SETTLE = 60
+# If the art channel is silent after one of our wakes, waking is doing harm on this TV: stop.
+# Delete this file to allow wakes again.
+STAY_ON_OFF = os.path.join(CFG, "stay_on_off.json")
 
 def _sun_time(day, latitude, longitude, rising=False):
     """Sunrise or sunset on `day` at a place, as an aware UTC datetime (to a few minutes);
@@ -2459,6 +2494,8 @@ def _in_window(start, end, now=None, cfg=None):
 def stay_on_arm(cfg=None, now=None):
     """Call after showing a picture: arm the watch if we're inside the stay-on hours."""
     cfg = load_config() if cfg is None else cfg
+    if os.path.exists(STAY_ON_OFF):
+        return False
     if not _in_window(cfg.get("stay_on_from"), cfg.get("stay_on_until"), now, cfg):
         return False
     try:
@@ -2512,7 +2549,17 @@ def stay_on_watch(ip, mac, linger=50, patience=60, settle=STAY_ON_SETTLE):
             pass
         time.sleep(3)
         if _port_open(ip, timeout=2):
-            _cal_log("rewake", f"the TV switched off after a picture change; back on after {time.time() - off:.0f}s")
+            took = time.time() - off
+            how = art_mode_after_wake(ip)
+            _cal_log("rewake", f"the TV switched off after a picture change; back on after {took:.0f}s{how}")
+            if "isn't answering" in how:
+                try:
+                    with open(STAY_ON_OFF, "w") as f:
+                        json.dump({"since": datetime.datetime.now().isoformat(timespec="seconds")}, f)
+                except OSError:
+                    pass
+                _cal_log("rewake disabled", "the art channel was silent after a wake; no more wakes "
+                                            f"until {os.path.basename(STAY_ON_OFF)} is deleted")
             return True
     _cal_log("rewake failed", f"no answer to Wake-on-LAN in {patience}s")
     return False
@@ -2908,7 +2955,7 @@ def main():
                     help="optional IP hint; the TV is found by MAC regardless (DHCP-proof)")
     ap.add_argument("--mac", default=os.environ.get("FRAME_MAC") or cfg["mac"],
                     help="the Frame's wireless MAC (or set FRAME_MAC env / config); the TV is located by this")
-    ap.add_argument("--token-file", default=os.path.join(CFG, "token.txt"))
+    ap.add_argument("--token-file", default=TOKEN)
     ap.add_argument("--fetch", type=int, default=cfg["fetch"])
     ap.add_argument("--query", default=None, help="freeform search term (overrides --theme)")
     ap.add_argument("--theme", default=cfg["content"], choices=list(THEMES) + ["cycle", "museum"],

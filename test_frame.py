@@ -1737,6 +1737,53 @@ class TestEnsureArtMode(unittest.TestCase):
         self.assertEqual(art.calls, [])
 
 
+class TestArtModeAfterWake(unittest.TestCase):
+    """After our own Wake-on-LAN: a TV that came up showing TV is put back in Art Mode."""
+
+    def _tv(self, mode, fail=False):
+        """Stand in for samsungtvws with one TV; returns the list of set_artmode calls."""
+        import sys, types
+        calls, state = [], {"mode": mode}
+        class Art:
+            def get_artmode(self):
+                if fail:
+                    raise OSError(60, "Operation timed out")
+                return state["mode"]
+            def set_artmode(self, value):
+                calls.append(value)
+                state["mode"] = value
+        class TV:
+            def __init__(self, **kw): pass
+            def art(self): return Art()
+            def send_key(self, key): calls.append(key)
+        saved, sleep = sys.modules.get("samsungtvws"), fp.time.sleep
+        sys.modules["samsungtvws"] = types.SimpleNamespace(SamsungTVWS=TV)
+        fp.time.sleep = lambda s: None
+        def undo():
+            fp.time.sleep = sleep
+            if saved is None:
+                sys.modules.pop("samsungtvws", None)
+            else:
+                sys.modules["samsungtvws"] = saved
+        self.addCleanup(undo)
+        return calls
+
+    def test_in_art_mode_nothing_is_sent_or_said(self):
+        calls = self._tv("on")
+        self.assertEqual(fp.art_mode_after_wake("10.0.0.2"), "")
+        self.assertEqual(calls, [])
+
+    def test_showing_tv_is_switched_and_the_log_says_so(self):
+        calls = self._tv("off")
+        self.assertIn("switched to Art Mode", fp.art_mode_after_wake("10.0.0.2"))
+        self.assertEqual(calls, ["on"])
+
+    def test_a_silent_art_channel_is_reported_and_no_key_is_pressed(self):
+        calls = self._tv("on", fail=True)
+        self.assertIn("isn't answering", fp.art_mode_after_wake("10.0.0.2"))
+        self.assertEqual(calls, [])
+
+
 class TestDoWipe(TempState):
     """The --wipe entry point: what it prints, and what local state it may touch."""
 

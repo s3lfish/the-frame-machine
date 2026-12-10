@@ -47,7 +47,10 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   `"sunrise-30"` half an hour before sunrise (for `latitude` / `longitude`, else the
   machine's rough location). The wake waits a minute for the TV to finish switching off:
   woken sooner, a TV came back with Art Mode frozen and stayed on all evening.
-  (2026-12-09)
+  After a wake it checks the TV came back in Art Mode (switching it over if it came up
+  showing TV), and if the art channel is silent it stops waking altogether (`rewake
+  disabled` in the log) until `~/.config/frame/stay_on_off.json` is deleted.
+  (2026-12-10)
 - **Change-now switches the TV to Art Mode.** If the TV is on but showing TV or an input,
   the panel's *Change the art now* button (new `--art-mode` flag) switches it to Art Mode
   before showing the new piece. Automatic runs and back/forward never do, so nobody watching
