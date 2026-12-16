@@ -13,7 +13,7 @@ Examples:
     python3 frame_push.py --preview /tmp/out.jpg --no-placard      # render only, don't touch the TV
 """
 
-import argparse, io, os, re, json, math, random, shutil, socket, subprocess, sys, time, warnings, datetime, html, platform
+import argparse, atexit, io, os, re, json, math, random, shutil, socket, subprocess, sys, time, warnings, datetime, html, platform
 import plistlib, tarfile
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
@@ -629,11 +629,10 @@ def art_mode_after_wake(ip, token_file=None, tries=4, gap=5):
     silent channel has been seen with Art Mode on the screen, so it is no reason to press power.
     Only call this straight after our own wake: at any other time a TV out of Art Mode is being
     watched."""
-    from samsungtvws import SamsungTVWS
     def mode():
         for i in range(tries):
             try:
-                art = SamsungTVWS(host=ip, port=8002, token_file=token_file or TOKEN, timeout=8).art()
+                art = connect_art(ip, token_file or TOKEN, 8)
                 return art, str(art.get_artmode()).strip().lower()
             except Exception:
                 if i < tries - 1:
@@ -742,6 +741,7 @@ def _watch_loop(args):
                     return run(args)
                 except _Unreachable as e:
                     print(f"  deferred: {e}")            # asleep again, or being watched; keep waiting
+                    hang_up()                            # don't hold the line until the next try
             i += 1
             time.sleep(interval)
         gave = "Gave up — the TV didn't wake within the watch window."
@@ -772,9 +772,31 @@ def locate_frame(args):
             f"sudo apt install {' '.join(APT_FOR[t] for t in missing)}).")
     return None
 
-def open_art(args, ip):
+_open_channels = []                              # art connections this process hasn't hung up yet
+
+def hang_up():
+    """Close every art connection this process opened. The 2022 Frame's art service stops
+    answering after a while (samsung-tv-ws-api blames a memory leak) and only a power cut brings it
+    back, so don't leave the TV holding connections nobody is using."""
+    while _open_channels:
+        try:
+            _open_channels.pop().close()
+        except Exception:
+            pass                                         # already gone
+
+atexit.register(hang_up)
+
+def connect_art(ip, token_file, timeout):
+    """A new art connection, hanging up any earlier one first (a closed one that gets used
+    again simply reconnects)."""
     from samsungtvws import SamsungTVWS
-    return SamsungTVWS(host=ip, port=8002, token_file=args.token_file, timeout=args.timeout).art()
+    hang_up()
+    art = SamsungTVWS(host=ip, port=8002, token_file=token_file, timeout=timeout).art()
+    _open_channels.append(art)
+    return art
+
+def open_art(args, ip):
+    return connect_art(ip, args.token_file, args.timeout)
 
 # ---------- wiping the TV's uploaded images ----------
 # The Frame files everything uploaded to it under "My Photos", and those content ids start

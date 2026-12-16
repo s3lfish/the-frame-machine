@@ -8,7 +8,8 @@ kept the fix honest. Stdlib unittest on purpose: no dev dependency to install, a
 pytest runs this file unchanged if you prefer it.
 """
 
-import argparse, os, tempfile, unittest, warnings
+import argparse, os, sys, tempfile, unittest, warnings
+from unittest import mock
 
 # Both modules derive their state paths from HOME at import time, so this has to happen
 # before the imports or the tests would read and overwrite the real ~/.config/frame.
@@ -2437,6 +2438,35 @@ class TestBanRemovesFromTv(TempState):
         self.assertTrue(r.get_json()["ok"])
         self.assertEqual(fp._load_list(fp.BLOCKLIST), ["wm:9"])
         self.assertEqual(fp._load_list(fp.PENDING_DELETE), ["MY_F0009"])
+
+
+
+class TestHangUp(unittest.TestCase):
+    """Only one art connection is held at a time, and none are left open."""
+
+    class Channel:
+        def __init__(self, fail=False):
+            self.closed, self.fail = 0, fail
+
+        def close(self):
+            self.closed += 1
+            if self.fail:
+                raise OSError("socket is already closed")
+
+    def test_a_new_connection_hangs_up_the_last(self):
+        made = [self.Channel(fail=True), self.Channel()]
+        todo = list(made)
+        lib = mock.MagicMock()
+        lib.SamsungTVWS.side_effect = lambda **kw: mock.MagicMock(art=lambda: todo.pop(0))
+        with mock.patch.dict(sys.modules, {"samsungtvws": lib}), \
+                mock.patch.object(fp, "_open_channels", []):
+            fp.connect_art("192.0.2.1", None, 5)
+            self.assertEqual(made[0].closed, 0)
+            fp.connect_art("192.0.2.1", None, 5)
+            self.assertEqual([c.closed for c in made], [1, 0])
+            fp.hang_up()
+            fp.hang_up()
+            self.assertEqual([c.closed for c in made], [1, 1])
 
 
 if __name__ == "__main__":

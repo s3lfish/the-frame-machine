@@ -6,6 +6,11 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
 ## [Unreleased]
 
 ### Changed
+- **Hangs up on the TV properly.** Every art connection is now closed as soon as a job is done
+  with it, and only one is open at a time. The 2022 Frame's art service can stop answering
+  until the TV is unplugged for 30 seconds; other owners report the same, and a library author
+  puts it down to a memory leak in the TV. Changing the art less often should also help, since
+  each change uploads the whole set again. (2026-12-17)
 - **Fullscreen, modern pictures by default.** The default is now a *modern mix* —
   Wikimedia Commons featured pictures, NASA's image library and Unsplash — shown edge
   to edge: anything within 20% of the screen's shape is trimmed to fit, the rest sits
