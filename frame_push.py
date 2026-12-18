@@ -267,6 +267,7 @@ LAST_PIECES = []                            # meta of pieces prepped this run (f
 CAL_STATE = os.path.join(CFG, "calendar_state.json")
 CAL_TICK = os.path.join(CFG, "calendar_tick.json")  # when the last full check ran, and whether the TV was up
 CAL_EVERY_SEC = 15 * 60                              # a full check (redraw or next picture) this often
+CAL_JOB_LIMIT = 300                                  # a full check gives up after this long (seconds)
 STAY_ON = os.path.join(CFG, "stay_on.json")          # armed by a picture change: wake the TV if it then switches off
 STAY_ON_SEC = 5 * 60                                 # ...within this long (it goes about 90 s after the change)
 CAL_LOG = os.path.join(CFG, "calendar_log.tsv")      # one line per calendar job, for judging how
@@ -2652,6 +2653,7 @@ def _calendar_job(args):
         _cal_log("skip", "an art change is under way")
         return
     started = time.time()
+    _job_limit(CAL_JOB_LIMIT)
     try:
         event, detail = _calendar_refresh(args) or ("skip", "")
         _cal_log(event, detail, started)
@@ -2659,7 +2661,24 @@ def _calendar_job(args):
         _cal_log("error", f"{type(e).__name__}: {e}", started)
         raise
     finally:
+        _job_limit(0)
         lock.close()
+
+def _job_limit(seconds, again=30):
+    """Give up on a full check that takes longer than `seconds` (0 = call it off). A TV that
+    accepts a connection and then says nothing once held a check for 76 minutes, and nothing
+    else can reach the TV while a check holds the lock. If the first interruption is caught and
+    retried, another follows every `again` seconds."""
+    import signal
+    def stop(signum, frame):
+        signal.alarm(again)
+        raise TimeoutError(f"gave up after {int(seconds)}s")
+    try:
+        if seconds:
+            signal.signal(signal.SIGALRM, stop)
+        signal.alarm(int(seconds))
+    except (ValueError, AttributeError):      # not the main thread, or no alarms on this system
+        pass
 
 def _calendar_refresh(args):
     cfg = load_config()

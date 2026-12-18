@@ -6,6 +6,9 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
 ## [Unreleased]
 
 ### Changed
+- **A stuck check gives up.** The 15-minute calendar check now stops after five minutes if the
+  TV accepts a connection and then says nothing. One such check sat for 76 minutes, and nothing
+  else could reach the TV in that time. (2026-12-18)
 - **Hangs up on the TV properly.** Every art connection is now closed as soon as a job is done
   with it, and only one is open at a time. The 2022 Frame's art service can stop answering
   until the TV is unplugged for 30 seconds; other owners report the same, and a library author

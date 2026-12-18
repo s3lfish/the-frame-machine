@@ -8,7 +8,7 @@ kept the fix honest. Stdlib unittest on purpose: no dev dependency to install, a
 pytest runs this file unchanged if you prefer it.
 """
 
-import argparse, os, sys, tempfile, unittest, warnings
+import argparse, os, sys, tempfile, time, unittest, warnings
 from unittest import mock
 
 # Both modules derive their state paths from HOME at import time, so this has to happen
@@ -2439,6 +2439,32 @@ class TestBanRemovesFromTv(TempState):
         self.assertEqual(fp._load_list(fp.BLOCKLIST), ["wm:9"])
         self.assertEqual(fp._load_list(fp.PENDING_DELETE), ["MY_F0009"])
 
+
+
+class TestJobLimit(unittest.TestCase):
+    """A full calendar check that hangs on a silent TV is interrupted."""
+    def tearDown(self):
+        fp._job_limit(0)
+
+    def test_a_stuck_check_is_interrupted(self):
+        fp._job_limit(1)
+        with self.assertRaises(TimeoutError):
+            time.sleep(5)
+
+    def test_called_off_in_time(self):
+        fp._job_limit(1)
+        fp._job_limit(0)
+        time.sleep(1.3)                      # no alarm goes off
+
+    def test_keeps_interrupting_a_retry_loop(self):
+        fp._job_limit(1, again=1)
+        hits = 0
+        for _ in range(2):
+            try:
+                time.sleep(5)
+            except TimeoutError:
+                hits += 1
+        self.assertEqual(hits, 2)
 
 
 class TestHangUp(unittest.TestCase):
