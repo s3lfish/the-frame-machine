@@ -2591,6 +2591,158 @@ def stay_on_watch(ip, mac, linger=50, patience=60, settle=STAY_ON_SETTLE):
     _cal_log("rewake failed", f"no answer to Wake-on-LAN in {patience}s")
     return False
 
+# ---------- restarting a TV whose art service has stopped ----------
+# The 2022 Frame's art service can stop answering while the rest of the TV works: the screen
+# keeps showing the last picture and nothing new gets through. Switching the TV off and on
+# doesn't clear it. A restart does, and the TV's "IP Remote" setting (Settings > All Settings >
+# Connection > Network > Expert Settings) offers one over the network: JSON-RPC over HTTPS on
+# port 1516, behind a token the TV hands out once someone presses Allow on its screen.
+IPR_PORT = 1516
+IPR_TOKEN = os.path.join(CFG, "ip_remote_token.txt")
+RESTART_STATE = os.path.join(CFG, "restart.json")    # silent checks in a row, and when we restarted
+RESTART_AFTER = 2                                    # this many silent checks in a row, then restart
+RESTART_PER_DAY = 3                                  # never more restarts than this in 24 hours
+
+def ip_remote(ip, method, params=None, token=None, timeout=8):
+    """One IP Remote request. Returns the reply's "result"; raises if the TV refuses or is silent."""
+    import http.client, ssl
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE                  # the TV signs its own certificate
+    try:
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    except Exception:
+        pass
+    body = {"jsonrpc": "2.0", "method": method, "id": 1}
+    args = dict(params or {})
+    if token:
+        args = {"AccessToken": token, **args}
+    if args:
+        body["params"] = args
+    conn = http.client.HTTPSConnection(ip, IPR_PORT, timeout=timeout, context=ctx)
+    try:
+        conn.request("POST", "/", json.dumps(body),
+                     {"Accept": "application/json", "Content-Type": "application/json"})
+        reply = json.loads(conn.getresponse().read().decode(errors="replace"))
+    finally:
+        conn.close()
+    if not isinstance(reply, dict) or not isinstance(reply.get("result"), dict):
+        raise RuntimeError(f"IP Remote {method}: {str(reply).replace(token or chr(0), '...')[:120]}")
+    return reply["result"]
+
+def _ipr_token():
+    try:
+        return open(IPR_TOKEN).read().strip() or None
+    except OSError:
+        return None
+
+def pair_ip_remote(args):
+    """--pair-ip-remote: ask the TV for an IP Remote token (someone presses Allow) and keep it."""
+    ip = locate_frame(args)
+    if not ip:
+        raise RuntimeError("The Frame isn't on the network. Turn it on and try again.")
+    if not _port_open(ip, IPR_PORT):
+        raise RuntimeError("The TV's IP Remote is off. Turn it on under Settings > All Settings > "
+                           "Connection > Network > Expert Settings > IP Remote, then try again.")
+    print("Asking the TV for access: press Allow on its screen (it must be showing TV, not Art Mode)...")
+    token = ip_remote(ip, "createAccessToken", timeout=60).get("AccessToken")
+    if not token:
+        raise RuntimeError("The TV didn't hand over a token. Try again and press Allow.")
+    os.makedirs(CFG, exist_ok=True)
+    fd = os.open(IPR_TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(token)
+    print("Paired. The TV can now be restarted from here.")
+
+def art_silent(event, detail):
+    """True if a calendar check found the TV on but its art service saying nothing useful."""
+    return event == "unreachable" and any(sign in detail for sign in
+                                          ("isHost", "{'data'", "Websocket Time out", "gave up after"))
+
+def restart_blocker(silent, restarts, now, enabled, paired, in_hours, picture_mode):
+    """Why NOT to restart the TV now ("" = go ahead). `silent` is how many checks in a row found
+    the art service silent; `restarts` the times (epoch seconds) of our earlier restarts."""
+    if silent < RESTART_AFTER:
+        return "waiting for a second silent check"
+    if not enabled:
+        return "restart_when_stuck is off"
+    if not paired:
+        return "not paired with the TV's IP Remote"
+    if not in_hours:
+        return "outside the stay-on hours"
+    if len([t for t in restarts if now - t < 86400]) >= RESTART_PER_DAY:
+        return f"already restarted {RESTART_PER_DAY} times in a day"
+    if picture_mode != "Ambient":            # "Ambient" = Art Mode is on the screen: nobody is watching TV
+        return f"the TV isn't showing art (picture mode {picture_mode})"
+    return ""
+
+def restart_tv(ip, token, down=60, up=240):
+    """Restart the TV and put it straight back in Art Mode. Returns a few words for the log."""
+    began = time.time()
+    ip_remote(ip, "powerControl", {"power": "reboot"}, token, timeout=15)
+    while _port_open(ip, timeout=2) and time.time() - began < down:
+        time.sleep(2)
+    if _port_open(ip, timeout=2):
+        return "the TV took the restart command but never went off"
+    while not _port_open(ip, timeout=2) and time.time() - began < up:
+        time.sleep(2)
+    if not _port_open(ip, timeout=2):
+        return f"the TV went off and didn't come back within {up}s"
+    took = time.time() - began
+    how = art_mode_after_wake(ip, tries=20, gap=3)   # it can come back showing TV: get the art back fast
+    return f"back after {took:.0f}s{how or '; in Art Mode'}"
+
+def restart_if_stuck(event, detail, ip=None, cfg=None, now=None):
+    """Call after each full calendar check. Counts silent checks and, when everything allows it
+    (see restart_blocker), restarts the TV. True if it restarted and the art service answers."""
+    try:
+        st = json.load(open(RESTART_STATE))
+    except Exception:
+        st = {}
+    if not art_silent(event, detail):
+        if event != "skip" and st.get("silent"):
+            st["silent"] = 0
+            _save_restart(st)
+        return False
+    now = time.time() if now is None else now
+    st["silent"] = int(st.get("silent", 0)) + 1
+    st["restarts"] = [t for t in st.get("restarts", []) if now - t < 7 * 86400]
+    _save_restart(st)
+    cfg = load_config() if cfg is None else cfg
+    token = _ipr_token()
+    mode = None
+    if ip and token and st["silent"] >= RESTART_AFTER and cfg.get("restart_when_stuck"):
+        try:
+            mode = ip_remote(ip, "getTVStates", token=token).get("pictureMode")
+        except Exception as e:
+            mode = f"unreadable: {str(e)[:60]}"
+    why = restart_blocker(st["silent"], st["restarts"], now, bool(cfg.get("restart_when_stuck")), bool(token and ip),
+                          _in_window(cfg.get("stay_on_from") or "06:00", cfg.get("stay_on_until") or "21:00", cfg=cfg),
+                          mode)
+    if why:
+        if st["silent"] >= RESTART_AFTER and cfg.get("restart_when_stuck"):
+            _cal_log("restart skipped", why)
+        return False
+    st["restarts"].append(now)
+    st["silent"] = 0
+    _save_restart(st)                                # recorded first, so a crash can't make a restart loop
+    started = time.time()
+    try:
+        how = restart_tv(ip, token)
+    except Exception as e:
+        _cal_log("restart failed", f"{type(e).__name__}: {str(e)[:120]}", started)
+        return False
+    _cal_log("restart", f"the art service had stopped; {how}", started)
+    return "isn't answering" not in how and how.startswith("back after")
+
+def _save_restart(st):
+    try:
+        os.makedirs(CFG, exist_ok=True)
+        with open(RESTART_STATE, "w") as f:
+            json.dump(st, f)
+    except OSError:
+        pass
+
 def show_piece(art, cid):
     """Put `cid` on the screen, and arm the stay-on watch (see above)."""
     art.select_image(cid, show=True)
@@ -2638,6 +2790,25 @@ def calendar_refresh(args):
         _save_tick(tick)
 
 
+def _showing(event):
+    """For the log, when the TV is on but not in Art Mode: what it says it is showing (needs the
+    IP Remote pairing; "" without it). Helps explain a TV that came on by itself."""
+    token, ip = _ipr_token(), _tick_ip()
+    if event != "in use" or not (token and ip):
+        return ""
+    try:
+        st = ip_remote(ip, "getTVStates", token=token, timeout=4)
+        return f"; source {st.get('inputSource')}, picture mode {st.get('pictureMode')}"
+    except Exception:
+        return ""
+
+def _tick_ip():
+    """The TV's address as the every-minute check last knew it."""
+    try:
+        return json.load(open(CAL_TICK)).get("ip")
+    except Exception:
+        return None
+
 def _save_tick(tick):
     try:
         with open(CAL_TICK, "w") as f:
@@ -2656,7 +2827,13 @@ def _calendar_job(args):
     _job_limit(CAL_JOB_LIMIT)
     try:
         event, detail = _calendar_refresh(args) or ("skip", "")
-        _cal_log(event, detail, started)
+        _cal_log(event, detail + _showing(event), started)
+        _job_limit(CAL_JOB_LIMIT + 180)              # a restart gets its own time: the TV takes ~75 s to come back
+        if restart_if_stuck(event, detail, _tick_ip()):
+            started = time.time()
+            _job_limit(CAL_JOB_LIMIT)
+            event, detail = _calendar_refresh(args) or ("skip", "")   # bring the wall up to date now
+            _cal_log(event, detail, started)
     except Exception as e:
         _cal_log("error", f"{type(e).__name__}: {e}", started)
         raise
@@ -2825,6 +3002,8 @@ def run(args):
         return _watch_loop(args)
     if getattr(args, "wipe", False):                      # destructive; renders and pushes nothing
         return do_wipe(args)
+    if getattr(args, "pair_ip_remote", False):
+        return pair_ip_remote(args)
     if getattr(args, "calendar_check", False):
         return calendar_check(args)
     if getattr(args, "calendar_preview", None):
@@ -3113,6 +3292,9 @@ def main():
                     help="JSON of calendar_* settings to preview without saving them")
     ap.add_argument("--calendar-list", dest="calendar_list", action="store_true",
                     help="print the calendars this machine can see, as JSON")
+    ap.add_argument("--pair-ip-remote", dest="pair_ip_remote", action="store_true",
+                    help="pair with the TV's IP Remote (turn the setting on first, then press Allow), so a "
+                         "TV whose art service has stopped can be restarted (config restart_when_stuck)")
     ap.add_argument("--wipe", action="store_true",
                     help="DELETE every uploaded image from the TV and exit. Irreversible. "
                          "Samsung's own bundled art is left alone")

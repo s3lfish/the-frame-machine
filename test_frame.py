@@ -2441,6 +2441,91 @@ class TestBanRemovesFromTv(TempState):
 
 
 
+class TestRestartWhenStuck(unittest.TestCase):
+    """A TV whose art service has stopped is restarted, carefully."""
+    SILENT = "art channel: {'data': {'clients': [{'isHost': False}]}, 'event': 'ms.channel.connect'}"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        for name in ("RESTART_STATE", "IPR_TOKEN"):
+            p = mock.patch.object(fp, name, os.path.join(self.dir.name, name))
+            p.start(); self.addCleanup(p.stop)
+        with open(fp.IPR_TOKEN, "w") as f:
+            f.write("made-up-token")
+        self.cfg = {"restart_when_stuck": True, "stay_on_from": "00:00", "stay_on_until": "23:59"}
+        self.log = mock.patch.object(fp, "_cal_log").start(); self.addCleanup(mock.patch.stopall)
+        self.states = mock.patch.object(fp, "ip_remote", return_value={"pictureMode": "Ambient"}).start()
+        self.restart = mock.patch.object(fp, "restart_tv", return_value="back after 75s; in Art Mode").start()
+
+    def check(self, event="unreachable", detail=None, now=1000.0, ip="10.0.0.9"):
+        return fp.restart_if_stuck(event, self.SILENT if detail is None else detail, ip, self.cfg, now)
+
+    def test_what_counts_as_silent(self):
+        self.assertTrue(fp.art_silent("unreachable", self.SILENT))
+        self.assertTrue(fp.art_silent("unreachable", "art channel: Websocket Time out: Connection timed out"))
+        self.assertFalse(fp.art_silent("unreachable", "art channel: timed out"))         # the TV is off
+        self.assertFalse(fp.art_silent("unreachable", "not on the network"))
+        self.assertFalse(fp.art_silent("rotate", "piece 2 of 6"))
+
+    def test_second_silent_check_restarts(self):
+        self.assertFalse(self.check())
+        self.restart.assert_not_called()
+        self.assertTrue(self.check(now=1900.0))
+        self.restart.assert_called_once_with("10.0.0.9", "made-up-token")
+
+    def test_a_good_check_in_between_starts_the_count_again(self):
+        self.check()
+        self.check("rotate", "piece 2 of 6")
+        self.assertFalse(self.check())
+        self.restart.assert_not_called()
+
+    def test_tv_off_is_not_silent(self):
+        for _ in range(4):
+            self.assertFalse(self.check(detail="art channel: timed out"))
+        self.restart.assert_not_called()
+
+    def test_never_while_someone_is_watching(self):
+        self.states.return_value = {"pictureMode": "Movie"}
+        self.check(); self.assertFalse(self.check())
+        self.restart.assert_not_called()
+        self.assertEqual(self.log.call_args[0][0], "restart skipped")
+
+    def test_off_unless_asked_for(self):
+        self.cfg["restart_when_stuck"] = False
+        self.check(); self.assertFalse(self.check())
+        self.restart.assert_not_called()
+        self.states.assert_not_called()
+
+    def test_not_without_pairing(self):
+        os.remove(fp.IPR_TOKEN)
+        self.check(); self.assertFalse(self.check())
+        self.restart.assert_not_called()
+
+    def test_not_outside_the_stay_on_hours(self):
+        self.cfg.update(stay_on_from="00:00", stay_on_until="00:00")
+        self.check(); self.assertFalse(self.check())
+        self.restart.assert_not_called()
+
+    def test_at_most_three_a_day(self):
+        now = 1000.0
+        for n in range(fp.RESTART_PER_DAY):
+            self.check(now=now); self.assertTrue(self.check(now=now + 900)); now += 3600
+        self.check(now=now); self.assertFalse(self.check(now=now + 900))
+        self.assertEqual(self.restart.call_count, fp.RESTART_PER_DAY)
+        self.assertTrue(self.check(now=now + 90000))                                   # a day later it may again
+
+    def test_a_restart_that_leaves_it_silent_is_not_a_success(self):
+        self.restart.return_value = "back after 75s; the art channel isn't answering"
+        self.check(); self.assertFalse(self.check())
+        self.assertEqual(self.log.call_args[0][0], "restart")
+
+    def test_a_failed_restart_is_logged_not_raised(self):
+        self.restart.side_effect = OSError("no route")
+        self.check(); self.assertFalse(self.check())
+        self.assertEqual(self.log.call_args[0][0], "restart failed")
+
+
 class TestJobLimit(unittest.TestCase):
     """A full calendar check that hangs on a silent TV is interrupted."""
     def tearDown(self):

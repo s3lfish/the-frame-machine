@@ -46,6 +46,14 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   are. (2026-11-09)
 
 ### Added
+- **Restarts a TV whose art service has stopped.** The 2022 Frame can stop accepting new
+  pictures while the rest of the TV works, and until now only unplugging it helped. With the
+  TV's *IP Remote* setting on (Settings > All Settings > Connection > Network > Expert Settings),
+  run `python3 frame_push.py --pair-ip-remote` once and press Allow on the TV, then set
+  `"restart_when_stuck": true` in the config. When two calendar checks in a row find the art
+  service silent, the TV is restarted and put straight back in Art Mode: only while art is on
+  the screen (never while someone is watching), only inside the stay-on hours, and at most
+  three times a day. Each one is a `restart` line in the calendar log. (2026-12-21)
 - **Stay on in the daytime** (`stay_on_from` / `stay_on_until` in config.json).
   A 2022 Frame with Night Mode on can switch itself off about 90 seconds after a new picture
   is shown, whenever it judges the room dark, which in some rooms is all day. Inside these
