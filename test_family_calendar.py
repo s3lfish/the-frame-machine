@@ -646,6 +646,147 @@ class CarriedOnUploads(unittest.TestCase):
         again.close()
 
 
+class Birthdays(unittest.TestCase):
+    """Contacts puts everyone with a birth date on the Birthdays calendar; the panel's ticks
+    decide whose stay on the wall. Every name and number here is made up."""
+
+    def bday(self, title, day="2026-12-10", cal="Birthdays", flag=True):
+        return fc.normalise({"title": title, "calendar": cal, "start": day, "all_day": True, "birthday": flag})
+
+    def titles(self, events, **kw):
+        return [i["title"] for i in fc.build_items(events, config(**kw))]
+
+    def test_whose_birthday(self):
+        for title, name in (("Dana Quill’s 40th Birthday", "Dana Quill"), ("Dana Quill's Birthday", "Dana Quill"),
+                            ("Chris’ Birthday", "Chris"), ("Bo Ash’s 9th birthday", "Bo Ash"),
+                            ("Anniversaire de Dana 40", "Anniversaire de Dana")):
+            self.assertEqual(fc.birthday_name(title), name)
+
+    def test_only_flagged_events_carry_the_flag(self):
+        self.assertTrue(self.bday("Dana Quill’s Birthday")["bday"])
+        self.assertNotIn("bday", ev("Picnic", "Home", "2026-12-11", all_day=True))
+
+    def test_an_unticked_persons_birthday_stays_off_the_wall(self):
+        events = [self.bday("Dana Quill’s 40th Birthday"), self.bday("Bo Ash’s Birthday")]
+        self.assertEqual(self.titles(events), ["Dana Quill’s 40th Birthday", "Bo Ash’s Birthday"])
+        self.assertEqual(self.titles(events, calendar_birthday_hide=["dana  quill"]), ["Bo Ash’s Birthday"])
+
+    def test_next_years_age_is_still_the_same_person(self):
+        self.assertEqual(self.titles([self.bday("Dana Quill’s 41st Birthday", "2027-12-10")],
+                                     calendar_birthday_hide=["Dana Quill"]), [])
+
+    def test_a_party_typed_into_the_family_calendar_always_shows(self):
+        events = [self.bday("Dana Quill’s Birthday"),
+                  ev("Dana Quill's birthday", "Home", "2026-12-12", all_day=True),
+                  ev("Dana's birthday dinner", "Home", "2026-12-12T18:00", "2026-12-12T20:00")]
+        self.assertEqual(self.titles(events, calendar_birthday_hide=["Dana Quill", "Dana"]),
+                         ["Dana Quill's birthday", "Dana's birthday dinner"])
+
+    def test_a_calendar_called_birthdays_counts_without_the_flag(self):
+        events = [self.bday("Dana Quill’s Birthday", flag=False), self.bday("Bo Ash’s Birthday", cal="Friends", flag=False)]
+        self.assertEqual(self.titles(events, calendar_birthday_hide=["Dana Quill", "Bo Ash"]), ["Bo Ash’s Birthday"])
+
+    def test_people_are_listed_once_by_name_with_their_next_birthday(self):
+        folk = fc.birthday_people([{"title": "Dana Quill’s 40th Birthday", "date": "2027-03-02"},
+                                   {"title": "Bo Ash’s Birthday", "date": "2027-01-05"},
+                                   {"title": "Dana Quill’s 40th Birthday", "date": "2027-03-02"},
+                                   {"title": "", "date": "2027-01-01"}])
+        self.assertEqual(folk, [{"name": "Bo Ash", "date": "2027-01-05"}, {"name": "Dana Quill", "date": "2027-03-02"}])
+
+    def test_a_file_of_events_lists_the_coming_years_birthdays(self):
+        soon = dt.date.today() + dt.timedelta(days=200)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "events.json")
+            with open(path, "w") as f:
+                json.dump([{"title": "Dana Quill’s Birthday", "calendar": "Birthdays", "start": str(soon), "all_day": True},
+                           {"title": "Swim", "calendar": "Riley", "start": f"{dt.date.today()}T16:00"}], f)
+            seen = fc.overview({"calendar_source": path})
+        self.assertEqual(seen, {"calendars": ["Riley"], "birthdays": [{"name": "Dana Quill", "date": str(soon)}]})
+
+    def phone_books(self, d, now):
+        """A made-up call history and address book in the shape macOS keeps them."""
+        import sqlite3
+        ago = lambda days: (now - dt.timedelta(days=days)).timestamp() - fc.APPLE_EPOCH
+        calls, book = os.path.join(d, "calls.db"), os.path.join(d, "book.db")
+        con = sqlite3.connect(calls)
+        con.execute("create table ZCALLRECORD (ZADDRESS, ZDATE, ZDURATION)")
+        con.executemany("insert into ZCALLRECORD values (?,?,?)", [
+            ("+61 400 111 222", ago(10), 95.0), (b"0400111222", ago(300), 12.0),      # Dana, two ways
+            ("0400 333 444", ago(5), 0.0),                                           # Bo never picked up
+            ("0400555666", ago(900), 60.0),                                          # Cy, too long ago
+            ("eve@example.com", ago(40), 30.0), ("", ago(1), 50.0)])                 # FaceTime; no number
+        con.commit(); con.close()
+        con = sqlite3.connect(book)
+        con.execute("create table ZABCDRECORD (Z_PK, ZFIRSTNAME, ZLASTNAME)")
+        con.execute("create table ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER)")
+        con.execute("create table ZABCDEMAILADDRESS (ZOWNER, ZADDRESS)")
+        con.executemany("insert into ZABCDRECORD values (?,?,?)",
+                        [(1, "Dana", "Quill"), (2, "Bo", "Ash"), (3, "Cy", None), (4, "Eve", "Marsh"), (5, "Nix", "Blank")])
+        con.executemany("insert into ZABCDPHONENUMBER values (?,?)",
+                        [(1, "0400 111 222"), (2, "+61400333444"), (3, "0400 555 666"), (5, "")])
+        con.execute("insert into ZABCDEMAILADDRESS values (4, 'Eve@Example.com')")
+        con.commit(); con.close()
+        return calls, book
+
+    def test_recent_calls_are_matched_to_contacts(self):
+        now = dt.datetime(2026, 12, 22, 12)
+        with tempfile.TemporaryDirectory() as d:
+            calls, book = self.phone_books(d, now)
+            got = fc.recent_calls(730, now=now, call_db=calls, contact_dbs=[book])
+        self.assertEqual(sorted(got), ["dana quill", "eve marsh"])
+        self.assertEqual(got["dana quill"], {"name": "Dana Quill", "calls": 2, "last": "2026-12-12"})
+        self.assertEqual(got["eve marsh"]["calls"], 1)
+
+    def test_a_card_answers_to_its_name_with_or_without_title_and_middle_name(self):
+        import sqlite3
+        now = dt.datetime(2026, 12, 22, 12)
+        with tempfile.TemporaryDirectory() as d:
+            calls, _ = self.phone_books(d, now)
+            book = os.path.join(d, "titles.db")
+            con = sqlite3.connect(book)
+            con.execute("create table ZABCDRECORD (Z_PK, ZTITLE, ZFIRSTNAME, ZMIDDLENAME, ZLASTNAME, ZSUFFIX)")
+            con.execute("create table ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER)")
+            con.execute("create table ZABCDEMAILADDRESS (ZOWNER, ZADDRESS)")
+            con.execute("insert into ZABCDRECORD values (1, 'Dr', 'Dana', 'May', 'Quill', null)")
+            con.execute("insert into ZABCDPHONENUMBER values (1, '0400 111 222')")
+            con.commit(); con.close()
+            got = fc.recent_calls(730, now=now, call_db=calls, contact_dbs=[book])
+        self.assertEqual(sorted(got), ["dana may quill", "dana quill", "dr dana may quill", "dr dana quill"])
+        self.assertEqual({(p["name"], p["calls"]) for p in got.values()}, {("Dana Quill", 2)})
+
+    def test_no_access_to_the_call_history_says_what_to_do(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(PermissionError) as e:
+                fc.recent_calls(call_db=os.path.join(d, "missing", "calls.db"), contact_dbs=[])
+        self.assertIn("Full Disk Access", str(e.exception))
+
+    def test_the_scan_is_saved_for_the_panel_and_changes_no_setting(self):
+        import contextlib, io
+        folk = [{"name": "Bo Ash", "date": "2027-01-05"}, {"name": "Dana Quill", "date": "2027-03-02"}]
+        called = {"dana quill": {"name": "Dana Quill", "calls": 2, "last": "2026-12-12"},
+                  "zed other": {"name": "Zed Other", "calls": 9, "last": "2026-12-01"}}
+        real = fc.overview, fc.recent_calls, fp.CFG
+        with tempfile.TemporaryDirectory() as d:
+            fc.overview, fc.recent_calls, fp.CFG = (lambda cfg, cfg_dir=None: {"calendars": [], "birthdays": folk}), \
+                (lambda days=730: called), d
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    fp.birthday_scan()
+                    fp.calendar_list()
+                saved = fc.saved_calls(d)
+                files = sorted(os.listdir(d))
+            finally:
+                fc.overview, fc.recent_calls, fp.CFG = real
+        self.assertEqual(files, [fc.CALLS_NAME])                       # and no config.json
+        self.assertEqual(list(saved["people"]), ["dana quill"])       # only birthday people are kept
+        self.assertIn("Dana Quill: 2 call(s), last 2026-12-12", out.getvalue())
+        listed = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual(listed["birthdays"], [{"name": "Bo Ash", "date": "2027-01-05"},
+                                               {"name": "Dana Quill", "date": "2027-03-02", "calls": 2, "last": "2026-12-12"}])
+        self.assertEqual(listed["calls_days"], 730)
+
+
 class ReaderApp(unittest.TestCase):
     """The macOS reader applet's export, read back the way the background job reads it."""
 
@@ -653,12 +794,16 @@ class ReaderApp(unittest.TestCase):
         today = dt.date.today()
         fake = [fc.normalise({"title": "Swim", "calendar": "Riley", "start": f"{today}T16:00", "end": f"{today}T17:00"}),
                 fc.normalise({"title": "Away", "calendar": "Mia", "all_day": True,
-                              "start": str(today), "end": str(today + dt.timedelta(days=2))})]
+                              "start": str(today), "end": str(today + dt.timedelta(days=2))}),
+                fc.normalise({"title": "Dana Quill’s 40th Birthday", "calendar": "Geburtstage", "all_day": True,
+                              "start": str(today), "birthday": True})]
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(fc.helper_path(d))
             real_read, real_names, real_run = fc.read_eventkit, fc.calendar_names_eventkit, fc.run_helper
-            def fake_read(first, last, timeout=20, calendars=None):
+            def fake_read(first, last, timeout=20, calendars=None, birthdays=None):
                 calendars.extend(["Mia", "Riley", "Work"])
+                birthdays.extend([{"title": "Dana Quill’s 40th Birthday", "date": str(today)},
+                                  {"title": "Bo Ash’s Birthday", "date": str(today + dt.timedelta(days=200))}])
                 return fake
             fc.read_eventkit = fake_read
             fc.export(d)
@@ -667,9 +812,13 @@ class ReaderApp(unittest.TestCase):
             try:
                 got = fc.read_events({"calendar_source": "eventkit"}, today, today + dt.timedelta(days=5), d)
                 names = fc.calendar_names({"calendar_source": "eventkit"}, d)
+                folk = fc.overview({"calendar_source": "eventkit"}, d)["birthdays"]
             finally:
                 fc.read_eventkit, fc.calendar_names_eventkit, fc.run_helper = real_read, real_names, real_run
                 fc.sys.platform = real_platform
+        self.assertEqual([p["name"] for p in folk], ["Bo Ash", "Dana Quill"])
+        self.assertEqual([e["cal"] for e in got if e.get("bday")], ["Geburtstage"])   # the flag survives
+        got = [e for e in got if not e.get("bday")]
         self.assertEqual(names, ["Mia", "Riley", "Work"])
         self.assertEqual(sorted(e["title"] for e in got), ["Away", "Swim"])
         away = [e for e in got if e["title"] == "Away"][0]

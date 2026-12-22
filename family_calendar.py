@@ -51,6 +51,7 @@ CAL_DEFAULTS = {
     "calendar_people": [],                # [{"key","name","aliases":[],"colour"}]
     "calendar_settings": {},              # calendar title -> {"show": all|line|off, "person", "line_label"}
     "calendar_keep_off": ["surprise", "secret"],
+    "calendar_birthday_hide": [],         # people whose contact birthdays stay off the wall
     "calendar_line_exceptions": ["day off", "leave"],
     "calendar_line_until": "17:00",       # a shrunk calendar's events from this time on show as themselves
     "calendar_schedule": [{"at": "06:30", "layout": "morning"},
@@ -90,8 +91,11 @@ def normalise(raw):
             first = start if isinstance(start, dt.date) and not isinstance(start, dt.datetime) else start.date()
             last = end if isinstance(end, dt.date) and not isinstance(end, dt.datetime) else end.date()
             last = max(first, last)
-            return {"title": title, "cal": str(raw.get("calendar") or ""), "all_day": True,
-                    "first": first, "last": last, "start": None, "end": None}
+            out = {"title": title, "cal": str(raw.get("calendar") or ""), "all_day": True,
+                   "first": first, "last": last, "start": None, "end": None}
+            if raw.get("birthday"):           # a contact's birthday, from the Birthdays calendar
+                out["bday"] = True
+            return out
         if not isinstance(start, dt.datetime):
             start = dt.datetime.combine(start, dt.time())
         if not isinstance(end, dt.datetime):
@@ -112,10 +116,11 @@ def read_file(path, first, last):
     return [e for e in out if e["last"] >= first and e["first"] <= last]
 
 
-def read_eventkit(first, last, timeout=20, calendars=None):
+def read_eventkit(first, last, timeout=20, calendars=None, birthdays=None):
     """Events from the Calendar app's store on this Mac. Needs pyobjc's EventKit and, once,
     the macOS calendar permission: run `python3 frame_push.py --calendar-check` by hand in
-    Terminal and allow it, because a background job can't answer the prompt."""
+    Terminal and allow it, because a background job can't answer the prompt. A `birthdays`
+    list is filled with the coming year of contact birthdays: [{"title", "date"}]."""
     import EventKit                       # pyobjc-framework-EventKit, macOS only
     from Foundation import NSDate, NSRunLoop
 
@@ -150,6 +155,18 @@ def read_eventkit(first, last, timeout=20, calendars=None):
     s = dt.datetime.combine(first, dt.time())
     e = dt.datetime.combine(last + dt.timedelta(days=1), dt.time())
     ns = lambda d: NSDate.dateWithTimeIntervalSince1970_(d.timestamp())
+    # The Birthdays calendar macOS makes from Contacts has a type of its own (4).
+    bday_type = getattr(EventKit, "EKCalendarTypeBirthday", 4)
+    is_bday = lambda cal: bool(cal) and cal.type() == bday_type
+    if birthdays is not None:
+        cals = [c for c in store.calendarsForEntityType_(EventKit.EKEntityTypeEvent) or [] if is_bday(c)]
+        if cals:
+            today = dt.datetime.combine(dt.date.today(), dt.time())
+            year = store.predicateForEventsWithStartDate_endDate_calendars_(
+                ns(today), ns(today + dt.timedelta(days=366)), cals)
+            for ev in store.eventsMatchingPredicate_(year) or []:
+                day = dt.datetime.fromtimestamp(ev.startDate().timeIntervalSince1970()).date()
+                birthdays.append({"title": ev.title() or "", "date": day.isoformat()})
     pred = store.predicateForEventsWithStartDate_endDate_calendars_(ns(s), ns(e), None)
     out = []
     for ev in store.eventsMatchingPredicate_(pred) or []:
@@ -162,7 +179,7 @@ def read_eventkit(first, last, timeout=20, calendars=None):
         else:
             raw = {"start": sd.isoformat(), "end": ed.isoformat()}
         raw.update(title=ev.title() or "", calendar=ev.calendar().title() if ev.calendar() else "",
-                   all_day=all_day)
+                   all_day=all_day, birthday=is_bday(ev.calendar()))
         n = normalise(raw)
         if n:
             out.append(n)
@@ -265,18 +282,21 @@ def export(cfg_dir):
     names as JSON. The first run waits up to two minutes for someone to answer macOS."""
     today = dt.date.today()
     try:
-        names = []
+        names, birthdays = [], []
         events = read_eventkit(today - dt.timedelta(days=EXPORT_BACK),
-                               today + dt.timedelta(days=EXPORT_AHEAD), timeout=120, calendars=names)
+                               today + dt.timedelta(days=EXPORT_AHEAD), timeout=120, calendars=names,
+                               birthdays=birthdays)
         raw = []
         for e in events:
             if e["all_day"]:
                 raw.append({"title": e["title"], "calendar": e["cal"], "all_day": True,
                             "start": e["first"].isoformat(), "end": e["last"].isoformat()})
+                if e.get("bday"):
+                    raw[-1]["birthday"] = True
             else:
                 raw.append({"title": e["title"], "calendar": e["cal"], "all_day": False,
                             "start": e["start"].isoformat(), "end": e["end"].isoformat()})
-        data = {"events": raw, "calendars": names}
+        data = {"events": raw, "calendars": names, "birthdays": birthdays}
     except Exception as e:
         data = {"error": f"{type(e).__name__}: {e}"[:300]}
     tmp = os.path.join(cfg_dir, EXPORT_NAME + ".tmp")
@@ -312,13 +332,164 @@ def read_events(cfg, first, last, cfg_dir=None):
 
 def calendar_names(cfg, cfg_dir=None):
     """Every calendar the events come from, for the panel's list."""
+    return overview(cfg, cfg_dir)["calendars"]
+
+
+def overview(cfg, cfg_dir=None):
+    """What the panel lists: {"calendars": every calendar's name, "birthdays": the people
+    with a contact birthday in the coming year, [{"name", "date"}] by name}."""
     src = cfg.get("calendar_source") or "eventkit"
     today = dt.date.today()
     if src == "eventkit":
         if _use_helper(cfg_dir):
-            return sorted(run_helper(cfg_dir).get("calendars", []))
-        return calendar_names_eventkit()
-    return sorted({e["cal"] for e in read_file(os.path.expanduser(src), today, today + dt.timedelta(days=60))})
+            data = run_helper(cfg_dir)
+            return {"calendars": sorted(data.get("calendars", [])),
+                    "birthdays": birthday_people(data.get("birthdays", []))}
+        return {"calendars": calendar_names_eventkit(), "birthdays": []}   # no reader app: names only
+    year = read_file(os.path.expanduser(src), today, today + dt.timedelta(days=366))
+    return {"calendars": sorted({e["cal"] for e in year if e["first"] <= today + dt.timedelta(days=60)}),
+            "birthdays": birthday_people({"title": e["title"], "date": e["first"].isoformat()}
+                                         for e in year if is_birthday(e))}
+
+
+# ----------------------------------------------------------------------------- birthdays
+
+# Contacts gives every card with a birth date an event on the Birthdays calendar, so a long
+# address book puts strangers' birthdays on the wall. The panel lists those people with a
+# tick each; the unticked ones are named in calendar_birthday_hide.
+BIRTHDAY_CALENDAR = "birthdays"           # a calendar called this counts when nothing flags the event
+_BDAY_TITLE = re.compile(r"^(?P<name>.+?)(?:['’]s|['’])?\s+(?:\d+\w*\s+)?birthday$", re.I)
+
+
+def is_birthday(e):
+    """A contact's birthday (not a party someone typed into the family calendar)."""
+    return bool(e.get("bday")) or (e["all_day"] and e["cal"].strip().lower() == BIRTHDAY_CALENDAR)
+
+
+def birthday_name(title):
+    """Whose birthday: 'Alex Example’s 41st Birthday' -> 'Alex Example'. A title in another
+    shape (another language) is kept, less the age, so it is still the same every year."""
+    t = " ".join(str(title).split())
+    m = _BDAY_TITLE.match(t)
+    return m.group("name").strip() if m else re.sub(r"\s*\b\d+\w*\b", "", t).strip()
+
+
+def _name_key(name):
+    return " ".join(str(name).replace("’", "'").lower().split())
+
+
+def birthday_people(birthdays):
+    """[{"title", "date"}] -> one entry a person, by name: [{"name", "date"}] with the
+    soonest date (two contact cards for one person are one line)."""
+    seen = {}
+    for b in birthdays:
+        name = birthday_name(b.get("title") or "")
+        k = _name_key(name)
+        if k and (k not in seen or str(b.get("date") or "") < seen[k]["date"]):
+            seen[k] = {"name": name, "date": str(b.get("date") or "")}
+    return sorted(seen.values(), key=lambda p: _name_key(p["name"]))
+
+
+CALLS_NAME = "birthday_calls.json"
+APPLE_EPOCH = 978307200                   # Apple's databases count seconds from 2001-01-01
+
+
+def _phone_key(address):
+    """A number as its last nine digits (so +61 4xx and 04xx agree); anything else, such as
+    a FaceTime email address, in lower case."""
+    if isinstance(address, bytes):
+        address = address.decode("utf-8", "ignore")
+    address = str(address or "").strip()
+    digits = re.sub(r"\D", "", address)
+    return digits[-9:] if len(digits) >= 8 and "@" not in address else address.lower()
+
+
+def recent_calls(days=730, now=None, call_db=None, contact_dbs=None):
+    """Who has been spoken to on the phone lately, from this Mac's own copies of the call
+    history and Contacts: {name key: {"name", "calls", "last"}} for every contact with a call
+    that connected in the past `days`. Nothing leaves the computer. macOS only, and only for
+    a program allowed to read those files (Full Disk Access): a background job usually isn't,
+    so this runs by hand (`python3 frame_push.py --birthday-scan`)."""
+    import glob
+    import sqlite3
+    home = os.path.expanduser("~")
+    call_db = call_db or os.path.join(home, "Library/Application Support/CallHistoryDB/CallHistory.storedata")
+    if contact_dbs is None:
+        contact_dbs = glob.glob(os.path.join(
+            home, "Library/Application Support/AddressBook/Sources/*/AddressBook-v22.abcddb"))
+    now = now or dt.datetime.now()
+    since = (now - dt.timedelta(days=days)).timestamp() - APPLE_EPOCH
+    ro = lambda path: sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        con = ro(call_db)
+        rows = con.execute("select ZADDRESS, ZDATE from ZCALLRECORD where ZDURATION > 0 and ZDATE >= ?",
+                           (since,)).fetchall()
+        con.close()
+        calls = {}
+        for address, when in rows:
+            calls.setdefault(_phone_key(address), []).append(when)
+        out = {}
+        for path in contact_dbs:
+            con = ro(path)
+            # The Birthdays calendar writes a name the way Contacts shows it ("Dr Dana May
+            # Quill"), so each card answers to every way of putting its name together.
+            have = {r[1] for r in con.execute("pragma table_info(ZABCDRECORD)")}
+            parts = [c for c in ("ZTITLE", "ZFIRSTNAME", "ZMIDDLENAME", "ZLASTNAME", "ZSUFFIX") if c in have]
+            names = {}
+            for row in con.execute(f"select Z_PK, {', '.join(parts)} from ZABCDRECORD"):
+                n = dict(zip(parts, row[1:]))
+                ways = [[n.get(c) for c in pick] for pick in (
+                    ("ZTITLE", "ZFIRSTNAME", "ZMIDDLENAME", "ZLASTNAME", "ZSUFFIX"),
+                    ("ZFIRSTNAME", "ZMIDDLENAME", "ZLASTNAME"), ("ZTITLE", "ZFIRSTNAME", "ZLASTNAME"),
+                    ("ZFIRSTNAME", "ZLASTNAME"))]
+                names[row[0]] = list(dict.fromkeys(w for w in (" ".join(x for x in way if x).strip()
+                                                               for way in ways) if w))
+            reach = [(o, a) for o, a in con.execute("select ZOWNER, ZFULLNUMBER from ZABCDPHONENUMBER")]
+            reach += [(o, a) for o, a in con.execute("select ZOWNER, ZADDRESS from ZABCDEMAILADDRESS")]
+            con.close()
+            for owner, address in reach:
+                ways, times = names.get(owner), calls.get(_phone_key(address))
+                if not ways or not times or not _phone_key(address):
+                    continue
+                keys = [_name_key(w) for w in ways]
+                p = next((out[k] for k in keys if k in out), None) or {"name": ways[-1], "times": set()}
+                p["times"].update(times)              # a second card for the same person adds to the first
+                for k in keys:
+                    out.setdefault(k, p)
+    except sqlite3.Error as e:
+        raise PermissionError("Couldn't read this Mac's call history or Contacts "
+                              f"({e}). The program running this needs Full Disk Access "
+                              "(System Settings > Privacy & Security).")
+    for p in {id(p): p for p in out.values()}.values():
+        times = p.pop("times")
+        p["calls"] = len(times)
+        p["last"] = dt.datetime.fromtimestamp(max(times) + APPLE_EPOCH).date().isoformat()
+    return out
+
+
+def scan_calls(cfg, cfg_dir, days=730):
+    """Match the birthday people against recent calls and save it for the panel:
+    {"scanned", "days", "people": {name key: {"name", "calls", "last"}}} with only the
+    birthday people who were called. Returns (birthday people, that dict)."""
+    folk = overview(cfg, cfg_dir)["birthdays"]
+    calls = recent_calls(days)
+    found = {_name_key(p["name"]): calls[_name_key(p["name"])] for p in folk if _name_key(p["name"]) in calls}
+    data = {"scanned": dt.datetime.now().isoformat(timespec="minutes"), "days": days, "people": found}
+    path = os.path.join(cfg_dir, CALLS_NAME)
+    with open(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(path + ".tmp", path)
+    return folk, data
+
+
+def saved_calls(cfg_dir):
+    """The last scan_calls result, or {} when there has been none."""
+    try:
+        with open(os.path.join(cfg_dir, CALLS_NAME)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 # ----------------------------------------------------------------------------- deciding
@@ -375,6 +546,7 @@ def build_items(events, cfg):
     folks = people(cfg)
     keep_off = [w.lower() for w in (cfg.get("calendar_keep_off") or []) if str(w).strip()]
     exceptions = [w.lower() for w in (cfg.get("calendar_line_exceptions") or []) if str(w).strip()]
+    no_bday = {_name_key(n) for n in (cfg.get("calendar_birthday_hide") or []) if str(n).strip()}
     try:
         hh, mm = (int(x) for x in str(cfg.get("calendar_line_until") or "17:00").split(":"))
         until = dt.time(hh, mm)
@@ -388,6 +560,8 @@ def build_items(events, cfg):
             continue
         low = e["title"].lower()
         if any(w in low for w in keep_off):
+            continue
+        if no_bday and is_birthday(e) and _name_key(birthday_name(e["title"])) in no_bday:
             continue
         who = st.get("person") or person_in(e["title"], folks) or HOME_KEY
         long_timed = (not e["all_day"]) and (e["end"] - e["start"]) >= dt.timedelta(hours=20)

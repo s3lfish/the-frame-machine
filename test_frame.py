@@ -2306,6 +2306,14 @@ class TestPanelRoutes(TempState):
         self.assertIn("Tap again to confirm", page)
         self.assertIn("body:JSON.stringify({confirm})", page)
 
+    def test_the_page_carries_the_birthday_ticks_and_saves_the_unticked(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="calbdays"', page)
+        self.assertIn("calendar_birthday_hide:bdayHidden()", page)
+        r = self.client.post("/save", json={"calendar_birthday_hide": ["Dana Quill"]})
+        self.assertTrue(r.get_json()["ok"])
+        self.assertEqual(fp.load_config()["calendar_birthday_hide"], ["Dana Quill"])
+
     def test_history_entries_are_escaped_into_the_page(self):
         """Bug: museum-supplied title and url went into innerHTML raw."""
         page = self.client.get("/").get_data(as_text=True)

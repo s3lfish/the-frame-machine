@@ -260,6 +260,19 @@ secrets, anything private); duplicates across calendars (three holiday calendars
 birthday ones) shown once; and a household list, so a name in a title gives the event that
 person's colour.
 
+**Whose birthdays.** Contacts puts everyone with a birth date on the Birthdays calendar. The
+panel lists those people with a tick each; untick the ones to keep off the wall. To start
+from the people you actually talk to, run this once on the Mac, then press *Only people I've
+phoned* in the list:
+
+```bash
+python3 frame_push.py --birthday-scan
+```
+
+It matches the Mac's own call history against Contacts (calls that connected in the past two
+years) and saves the result beside the config; nothing leaves the computer. macOS only lets a
+program with Full Disk Access read those files, so run it from a terminal that has it.
+
 **Short labels (optional).** Claude rewrites what's left into short labels
 ("Players/Staff & Families Xmas Brunch – Indoor Facility" becomes "Club Xmas brunch") and
 says which days matter most. Only event titles and calendar names are sent, once per new

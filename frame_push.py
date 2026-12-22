@@ -2967,12 +2967,37 @@ def calendar_check(args):
             print(f"  {i['first']}  {i['kind']:6}  w{i.get('weight', 1)}  {i['who']:4}  {i.get('label', i['title'])}")
 
 def calendar_list():
-    """--calendar-list: the calendar names this machine can see, as JSON (for the panel)."""
+    """--calendar-list: the calendar names this machine can see, as JSON (for the panel), and
+    the people with a contact birthday, each with their recent calls if --birthday-scan has run."""
     cfg = load_config()
     try:
-        print(json.dumps({"ok": True, "calendars": fcal.calendar_names(cfg, CFG)}))
+        seen = fcal.overview(cfg, CFG)
+        scan = fcal.saved_calls(CFG)
+        called = scan.get("people") or {}
+        folk = [dict(p, **{k: v for k, v in (called.get(fcal._name_key(p["name"])) or {}).items()
+                           if k in ("calls", "last")}) for p in seen["birthdays"]]
+        print(json.dumps({"ok": True, "calendars": seen["calendars"], "birthdays": folk,
+                          "calls_scanned": scan.get("scanned"), "calls_days": scan.get("days")}))
     except Exception as e:
         print(json.dumps({"ok": False, "calendars": [], "message": str(e)[:300]}))
+
+def birthday_scan():
+    """--birthday-scan: run by hand on the Mac. Looks up which of the people with a birthday
+    in Contacts have been spoken to on the phone in the past two years, and saves that for
+    the panel's birthday list. Changes no setting, and nothing leaves this computer."""
+    try:
+        folk, scan = fcal.scan_calls(load_config(), CFG)
+    except Exception as e:
+        print(f"Couldn't look up the calls: {e}")
+        return 1
+    called = scan["people"]
+    print(f"{len(folk)} people have a birthday in Contacts. {len(called)} of them were spoken to "
+          f"on the phone in the past {scan['days']} days:")
+    for p in folk:
+        c = called.get(fcal._name_key(p["name"]))
+        if c:
+            print(f"  {p['name']}: {c['calls']} call(s), last {c['last']}")
+    print("The panel's birthday list now shows these; untick the rest there and save.")
 
 def calendar_preview(args, out):
     """--calendar-preview PATH: draw the calendar for now on the newest clean piece (or a
@@ -3012,6 +3037,8 @@ def run(args):
         return calendar_refresh(args)
     if getattr(args, "calendar_list", False):
         return calendar_list()
+    if getattr(args, "birthday_scan", False):
+        return birthday_scan()
     mat_rgb = MAT_COLORS[args.mat]
     if getattr(args, "tone_weights", None) is not None:   # live weights from the panel override config's
         global _TONE_WEIGHTS
@@ -3292,6 +3319,9 @@ def main():
                     help="JSON of calendar_* settings to preview without saving them")
     ap.add_argument("--calendar-list", dest="calendar_list", action="store_true",
                     help="print the calendars this machine can see, as JSON")
+    ap.add_argument("--birthday-scan", dest="birthday_scan", action="store_true",
+                    help="look up which birthday contacts were phoned in the past two years (run by hand "
+                         "on the Mac; needs Full Disk Access), for the panel's birthday list")
     ap.add_argument("--pair-ip-remote", dest="pair_ip_remote", action="store_true",
                     help="pair with the TV's IP Remote (turn the setting on first, then press Allow), so a "
                          "TV whose art service has stopped can be restarted (config restart_when_stuck)")

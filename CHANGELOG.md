@@ -46,6 +46,14 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   are. (2026-11-09)
 
 ### Added
+- **Pick whose birthdays reach the wall.** Contacts gives everyone with a birth date an event
+  on the Birthdays calendar, so a long address book fills the wall with people you haven't
+  seen in years. The panel's calendar card now lists those people with a tick each; untick
+  someone and their birthday stays off (a party you typed into a family calendar always
+  shows). On a Mac, `python3 frame_push.py --birthday-scan` looks up which of them you've
+  spoken to on the phone in the past two years, from the Mac's own call history, and the
+  list's "Only people I've phoned" button ticks just those. Nothing leaves the computer;
+  the scan needs Full Disk Access for whatever runs it. (2026-12-22)
 - **Restarts a TV whose art service has stopped.** The 2022 Frame can stop accepting new
   pictures while the rest of the TV works, and until now only unplugging it helped. With the
   TV's *IP Remote* setting on (Settings > All Settings > Connection > Network > Expert Settings),

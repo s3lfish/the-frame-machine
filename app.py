@@ -636,6 +636,11 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  .calrow{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
    padding:8px 0;border-bottom:1px solid var(--line)} .calrow .vname{font-size:14px}
  .calrow select{width:auto;padding:7px 8px;font-size:13px}
+ #calbdays{max-height:340px;overflow-y:auto;border:1px solid var(--line);border-radius:10px;padding:2px 12px;margin-top:8px}
+ #calbdays .chk{padding:7px 0;border-bottom:1px solid var(--line);font-size:14px} #calbdays .chk:last-child{border-bottom:0}
+ .bdaybtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+ .bdaybtns button{background:#303033;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 12px;font-size:13px;cursor:pointer}
+ .bdaybtns button:disabled{opacity:.45;cursor:default}
  details summary{cursor:pointer;color:var(--sub)} details input{margin-top:8px}
  .nowrow{display:flex;gap:16px;align-items:flex-start}
  #cur{width:190px;border-radius:8px;border:1px solid var(--line);display:none}
@@ -804,6 +809,12 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   <input type="text" id="cal_people" class="txt" placeholder="e.g. Sam, Alex (Al), Riley, Mia">
   <label class="f" style="margin-top:16px">Calendars <span class="sub">— off, every event, or one line a day (“Alex at work 08:00 to 14:30”)</span></label>
   <div id="callist" class="sub">Loading…</div>
+  <div id="calbdaywrap" style="display:none">
+   <label class="f" style="margin-top:16px">Birthdays <span class="sub">— everyone in Contacts with a birth date; untick the ones to keep off the wall</span></label>
+   <div id="calbdaynote" class="sub"></div>
+   <div class="bdaybtns"><button type="button" id="calbdaycalled">Only people I've phoned</button><button type="button" id="calbdayall">Everyone</button><button type="button" id="calbdaynone">No one</button></div>
+   <div id="calbdays"></div>
+  </div>
   <label class="f" style="margin-top:16px">Keep off the wall <span class="sub">— events whose titles contain any of these, comma-separated</span></label>
   <input type="text" id="cal_keep_off" class="txt" placeholder="surprise, secret">
   <label class="f" style="margin-top:16px">Through the day</label>
@@ -996,6 +1007,7 @@ function calCollect(){
   return {calendar_enabled:$('calendar_enabled').checked, calendar_people:calPeople(),
     calendar_settings:calSettings,
     calendar_keep_off:$('cal_keep_off').value.split(',').map(x=>x.trim()).filter(Boolean),
+    calendar_birthday_hide:bdayHidden(),
     calendar_schedule:calSchedule(), calendar_weekend_morning:$('calendar_weekend_morning').checked,
     calendar_weather:$('calendar_weather').checked, calendar_labels:$('cal_claude').checked?'claude':'off'};}
 function calRows(names){const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1008,9 +1020,38 @@ function calRows(names){const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp
       +'</select><select class="calwho" aria-label="Whose calendar is '+esc(n)+'"><option value="">Anyone</option>'
       +people.map(p=>'<option value="'+esc(p.key)+'"'+(p.key===who?' selected':'')+'>'+esc(p.name)+'</option>').join('')
       +'</select></span></div>';}).join(''):'No calendars found. On a Mac, run <code>python3 frame_push.py --calendar-check</code> once in Terminal to allow calendar access.';}
+// Birthdays: Contacts puts everyone with a birth date on the Birthdays calendar. Each person
+// gets a tick; the unticked names are saved as calendar_birthday_hide.
+const bdayKey=n=>String(n).replace(/’/g,"'").toLowerCase().split(' ').filter(Boolean).join(' ');
+let bdayPeople=[], bdayLoaded=false, bdayScan='';
+function bdayBoxes(){return [...document.querySelectorAll('#calbdays input')];}
+function bdayHidden(){            // the unticked people, and anyone hidden before who isn't listed now
+  if(!bdayLoaded) return cfg.calendar_birthday_hide||[];
+  const listed=new Set(bdayPeople.map(p=>bdayKey(p.name)));
+  return bdayBoxes().filter(i=>!i.checked).map(i=>i.dataset.name)
+    .concat((cfg.calendar_birthday_hide||[]).filter(n=>!listed.has(bdayKey(n))));}
+function bdayCount(){const b=bdayBoxes();
+  $('calbdaynote').innerHTML=b.filter(i=>i.checked).length+' of '+b.length+' on the wall. '+bdayScan;}
+function bdayRows(j){const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const day=(d,y)=>{const x=new Date(d+'T12:00'); return isNaN(x)?'':x.toLocaleDateString(undefined,y?{day:'numeric',month:'short',year:'numeric'}:{day:'numeric',month:'short'});};
+  bdayPeople=j.birthdays||[]; bdayLoaded=!!j.ok;
+  $('calbdaywrap').style.display=bdayPeople.length?'block':'none';
+  const hide=new Set((cfg.calendar_birthday_hide||[]).map(bdayKey));
+  $('calbdays').innerHTML=bdayPeople.map(p=>'<label class="chk"><input type="checkbox" data-name="'+esc(p.name)+'"'
+    +(p.calls?' data-called="1"':'')+(hide.has(bdayKey(p.name))?'':' checked')+'><span>'+esc(p.name)
+    +' <span class="sub">'+day(p.date)+(p.calls?' · '+p.calls+(p.calls==1?' call':' calls')+', last '+day(p.last,1):'')
+    +'</span></span></label>').join('');
+  $('calbdaycalled').disabled=!j.calls_scanned;
+  bdayScan=j.calls_scanned?'Phone calls looked up '+day(String(j.calls_scanned).slice(0,10),1)+'.'
+    :'To tick only the people you have phoned lately, run <code>python3 frame_push.py --birthday-scan</code> on this Mac first.';
+  bdayCount();}
+$('calbdays').onchange=bdayCount;
+const bdaySet=f=>{bdayBoxes().forEach(i=>{i.checked=f(i);}); bdayCount();};
+$('calbdaycalled').onclick=()=>bdaySet(i=>!!i.dataset.called);
+$('calbdayall').onclick=()=>bdaySet(()=>true); $('calbdaynone').onclick=()=>bdaySet(()=>false);
 let calNames=[];
 async function loadCalendars(){try{const j=await (await fetch('/calendars')).json();
-  calNames=j.calendars||[]; calRows(calNames);
+  calNames=j.calendars||[]; calRows(calNames); bdayRows(j);
   if(!j.ok&&j.message) $('callist').innerHTML+='<br>'+j.message.replace(/</g,'&lt;');}
   catch(e){$('callist').textContent='Couldn\\'t read the calendars: '+e;}}
 function syncCal(){$('calopts').style.display=$('calendar_enabled').checked?'block':'none';
