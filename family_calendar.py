@@ -733,6 +733,32 @@ LABEL_BATCH = 25
 LABEL_MAX_TOKENS = 16000
 
 
+def _reply_objects(text):
+    """The labelled events in a reply. Usually one JSON list; now and then the model sends
+    two lists, or one object a line, so anything but a clean list is read object by object."""
+    try:
+        arr = json.loads(text[text.index("["): text.rindex("]") + 1])
+        if isinstance(arr, list):
+            return [o for o in arr if isinstance(o, dict)]
+    except ValueError:
+        pass
+    out, at, read = [], 0, json.JSONDecoder()
+    while True:
+        at = text.find("{", at)
+        if at < 0:
+            break
+        try:
+            o, at = read.raw_decode(text, at)
+        except ValueError:
+            at += 1
+            continue
+        if isinstance(o, dict):
+            out.append(o)
+    if not out:
+        raise ValueError(f"couldn't read the reply ({len(text)} characters of text)")
+    return out
+
+
 def _ask_claude(pairs, cfg, cfg_dir, post=None):
     key = _api_key(cfg_dir)
     if not key:
@@ -767,8 +793,7 @@ def _ask_claude(pairs, cfg, cfg_dir, post=None):
                 kinds = ",".join(str(b.get("type")) for b in body["content"])
                 raise ValueError(f"no list in the reply (stop: {body.get('stop_reason')}, "
                                  f"blocks: {kinds or 'none'}, {len(text)} characters of text)")
-            arr = json.loads(text[text.index("["): text.rindex("]") + 1])
-            for o in arr:
+            for o in _reply_objects(text):
                 k, label = str(o.get("id", "")), " ".join(str(o.get("label") or "").split())
                 if not k or not label:
                     continue

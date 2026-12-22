@@ -204,6 +204,15 @@ class Labels(unittest.TestCase):
         fc.label_items(items, cfg, self.dir, post=bad)
         self.assertEqual(items[0]["label"], "Haircut")
 
+    def test_a_reply_in_two_lists_or_a_line_each_is_still_read(self):
+        one, two = {"id": "a", "label": "Swim [pool]"}, {"id": "b", "label": "Gym"}
+        for text in (json.dumps([one]) + "\n\n" + json.dumps([two]),            # two lists
+                     json.dumps(one) + "\n" + json.dumps(two),                  # one object a line
+                     "Here:\n" + json.dumps([one, two]) + "\nDone."):
+            self.assertEqual(fc._reply_objects(text), [one, two])
+        with self.assertRaises(ValueError):
+            fc._reply_objects("[nothing useful]")
+
     def test_without_the_model_birthdays_and_holidays_are_big_days(self):
         items = fc.build_items([ev("Sam's Birthday", "Birthdays", "2026-12-12", all_day=True),
                                 ev("Boxing Day", "SA holidays", "2026-12-26", all_day=True),

@@ -118,6 +118,9 @@ The format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.
   Wikimedia searches stick to scenery and leave out scanned paintings. (2026-11-09)
 
 ### Fixed
+- **Short labels no longer fall back when Claude answers in two lists.** A reply split
+  into two lists, or sent as one object a line, was thrown away, so those titles stayed
+  unlabelled and were asked for again at every check. (2026-12-22)
 - **A reshown favourite comes from the source you picked.** A scheduled run has a 20%
   chance of reshowing a favourite, and it picked from all of them. With the aerials
   configured, a Met favourite saved in the museum days kept turning up among them. The
